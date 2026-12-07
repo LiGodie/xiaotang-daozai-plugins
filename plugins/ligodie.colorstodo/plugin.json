@@ -1,0 +1,97 @@
+{
+  "id": "ligodie.colorstodo",
+  "name": "分色待办",
+  "author": "LiGodie",
+  "version": "1.0.0",
+  "api": 1,
+  "runtime": "js",
+  "entry": "main.js",
+  "cover": "cover.png",
+  "owner": "status",
+  "capabilities": [
+    "status.page",
+    "status.canvas",
+    "action",
+    "storage",
+    "settings",
+    "timer",
+    "island.pinned"
+  ],
+  "dataVersion": 1,
+  "permissions": {},
+  "navigationIcon": {
+    "path": "M6 4.5H18V19.5H6Z M9 9H15 M9 13H15 M9 17H13",
+    "background": "#E26663"
+  },
+  "settings": [
+    {
+      "key": "colors",
+      "label": "颜色标签（顺序即优先级）",
+      "type": "list",
+      "default": "[{\"hex\":\"red\"},{\"hex\":\"yellow\"},{\"hex\":\"blue\"},{\"hex\":\"green\"}]",
+      "maxItems": 8,
+      "item": [
+        { "key": "hex", "label": "颜色", "type": "color", "default": "blue" }
+      ]
+    },
+    {
+      "key": "stat_mode",
+      "label": "标题「已完成」右侧统计口径",
+      "type": "choice",
+      "default": "today",
+      "choices": [
+        { "value": "today", "label": "今日完成事项" },
+        { "value": "total", "label": "总完成事项" }
+      ]
+    },
+    {
+      "key": "countdown_hours",
+      "label": "倒计时显示阈值（距到期不足该时长时显示）",
+      "type": "choice",
+      "default": "24",
+      "choices": [
+        { "value": "0", "label": "不显示倒计时" },
+        { "value": "1", "label": "1 小时" },
+        { "value": "6", "label": "6 小时" },
+        { "value": "12", "label": "12 小时" },
+        { "value": "24", "label": "24 小时" },
+        { "value": "48", "label": "48 小时" }
+      ]
+    },
+    {
+      "key": "carousel_mode",
+      "label": "状态栏轮播方式（需先在插件设置开启「在岛上常驻显示」）",
+      "type": "choice",
+      "default": "off",
+      "choices": [
+        { "value": "off", "label": "不轮播" },
+        { "value": "all", "label": "轮播全部待办" },
+        { "value": "pinned", "label": "只轮播置顶" },
+        { "value": "color", "label": "只轮播某个颜色" }
+      ]
+    },
+    {
+      "key": "carousel_color",
+      "label": "轮播颜色（第几个颜色标签，1–8，按上方颜色顺序）",
+      "type": "number",
+      "default": "1",
+      "min": 1,
+      "max": 8,
+      "step": 1
+    }
+  ],
+  "statusLayout": {
+    "components": [
+      { "type": "canvas" }
+    ],
+    "canvasFields": [
+      { "key": "name", "rect": [6, 278, 240, 28], "placeholder": "写点什么，回车添加…", "action": "add" }
+    ],
+    "style": {
+      "accent": "#E26663",
+      "density": "compact",
+      "surface": "card"
+    }
+  },
+  "refreshSeconds": 60
+}
