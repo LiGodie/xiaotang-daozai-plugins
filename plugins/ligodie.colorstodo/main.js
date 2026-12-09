@@ -58,7 +58,7 @@ function pillWidth(text) {
     return w + 16;
 }
 
-// ---- 日期：纯整数运算，不调用 Date.parse ----
+// ---- 日期：日序用纯整数，时间戳按宿主本地时区（含夏令时）换算 ----
 
 // 读取定长数字，遇非数字返回 -1
 function dig(s, start, len) {
@@ -87,7 +87,7 @@ function dayNumber(y, m, d) {
 var NO_DATE = { day: null, ms: NaN, clock: false };
 
 // "YYYY-MM-DD" / "YYYY-MM-DD HH:mm" → { day, ms, clock }
-// day：日期部分合法时的日序号，否则 null；ms：完整合法时的时间戳（+08:00），否则 NaN；
+// day：日期部分合法时的日序号，否则 null；ms：完整合法时的时间戳（宿主本地时区），否则 NaN；
 // clock：是否为「日期 时间」形态（时间越界仍为 true，与原 hasClock 正则一致）
 // 边界按宿主实测：月须 1-12、日须 1-31（超出当月天数按 Date 规则溢出到下月）、时 0-23、分 0-59
 function scanDate(s) {
@@ -105,7 +105,8 @@ function scanDate(s) {
     }
     var day = mo >= 1 && mo <= 12 && d >= 1 && d <= 31 ? dayNumber(y, mo, d) : null;
     var ms = NaN;
-    if (day !== null && clock && h <= 23 && mi <= 59) ms = (day * 1440 + h * 60 + mi - 480) * 60000;
+    // 用宿主本地时区构造，跟随岛仔所在时区与夏令时；日超出当月天数时 Date 自然溢出到下月，与 dayNumber 一致
+    if (day !== null && clock && h <= 23 && mi <= 59) ms = new Date(y, mo - 1, d, h, mi).getTime();
     return { day: day, ms: ms, clock: clock };
 }
 
@@ -141,7 +142,10 @@ function normalizeDate(raw, today) {
 
 function localNow(nowMs, today) {
     if (isNaN(nowMs)) return normalizeDate(str(today) + " 09:00", today);
-    return new Date(nowMs + 8 * 3600000).toISOString().slice(0, 16).replace("T", " ");
+    var d = new Date(nowMs);
+    if (isNaN(d.getTime())) return normalizeDate(str(today) + " 09:00", today);
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) +
+        " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
 }
 
 // 时长文案：按精度收敛，不出现「0 时」「0 分」
@@ -415,8 +419,8 @@ function firstWeekday(month) {
 }
 
 function defaultCalTime(nowMs, today) {
-    var base = isNaN(nowMs) ? Date.parse(str(today) + "T09:00:00+08:00") : nowMs + 3600000;
-    var parts = splitDateTime(localNow(base, today), today);
+    var parts = isNaN(nowMs) ? splitDateTime(str(today) + " 09:00", today)
+                             : splitDateTime(localNow(nowMs + 3600000, today), today);
     if (!parts.date) parts = { date: today, hour: 9, minute: 0, hasTime: true };
     parts.minute = 0;
     return parts;
