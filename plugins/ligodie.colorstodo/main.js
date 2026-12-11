@@ -58,7 +58,9 @@ function pillWidth(text) {
     return w + 16;
 }
 
-// ---- 日期：日序用纯整数，时间戳按宿主本地时区（含夏令时）换算 ----
+// ---- 日期：全部纯整数运算，时区只用宿主传入的 tz.offset_minutes ----
+// 宿主注入 now（UTC 毫秒）、today（本地日期）、tz.offset_minutes（本地相对 UTC 的分钟偏移）。
+// 不用引擎的本地 Date 构造/解析：宿主 QuickJS 的本地时区语义与系统不一致（实测只偏移 8 分钟）。
 
 // 读取定长数字，遇非数字返回 -1
 function dig(s, start, len) {
@@ -84,13 +86,27 @@ function dayNumber(y, m, d) {
     return era * 146097 + yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy - 719468;
 }
 
+// 日序号 → 公历 { y, m, d }（dayNumber 的逆运算，Hinnant）
+function civilFromDays(z) {
+    z += 719468;
+    var era = Math.floor(z / 146097);
+    var doe = z - era * 146097;
+    var yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+    var y = yoe + era * 400;
+    var doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+    var mp = Math.floor((5 * doy + 2) / 153);
+    var d = doy - Math.floor((153 * mp + 2) / 5) + 1;
+    var m = mp + (mp < 10 ? 3 : -9);
+    return { y: m <= 2 ? y + 1 : y, m: m, d: d };
+}
+
 var NO_DATE = { day: null, ms: NaN, clock: false };
 
 // "YYYY-MM-DD" / "YYYY-MM-DD HH:mm" → { day, ms, clock }
-// day：日期部分合法时的日序号，否则 null；ms：完整合法时的时间戳（宿主本地时区），否则 NaN；
+// day：日期部分合法时的日序号，否则 null；ms：按宿主 tz 偏移换算的 UTC 时间戳，否则 NaN；
 // clock：是否为「日期 时间」形态（时间越界仍为 true，与原 hasClock 正则一致）
 // 边界按宿主实测：月须 1-12、日须 1-31（超出当月天数按 Date 规则溢出到下月）、时 0-23、分 0-59
-function scanDate(s) {
+function scanDate(s, offsetMin) {
     var n = s.length;
     if (n !== 10 && n !== 16) return NO_DATE;
     if (s.charCodeAt(4) !== 45 || s.charCodeAt(7) !== 45) return NO_DATE;
@@ -105,8 +121,9 @@ function scanDate(s) {
     }
     var day = mo >= 1 && mo <= 12 && d >= 1 && d <= 31 ? dayNumber(y, mo, d) : null;
     var ms = NaN;
-    // 用宿主本地时区构造，跟随岛仔所在时区与夏令时；日超出当月天数时 Date 自然溢出到下月，与 dayNumber 一致
-    if (day !== null && clock && h <= 23 && mi <= 59) ms = new Date(y, mo - 1, d, h, mi).getTime();
+    // 本地墙钟 → UTC 毫秒：日序 * 1440 + 时分 - 宿主偏移；与 now（UTC 毫秒）同尺度直接比较
+    if (day !== null && clock && h <= 23 && mi <= 59)
+        ms = (day * 1440 + h * 60 + mi - (offsetMin || 0)) * 60000;
     return { day: day, ms: ms, clock: clock };
 }
 
@@ -140,12 +157,15 @@ function normalizeDate(raw, today) {
     return parts.date + " " + pad2(parts.hour) + ":" + pad2(parts.minute);
 }
 
-function localNow(nowMs, today) {
+// UTC 毫秒 → 宿主本地墙钟 "YYYY-MM-DD HH:mm"（纯整数，不经过引擎的本地 Date）
+function localNow(nowMs, today, offsetMin) {
     if (isNaN(nowMs)) return normalizeDate(str(today) + " 09:00", today);
-    var d = new Date(nowMs);
-    if (isNaN(d.getTime())) return normalizeDate(str(today) + " 09:00", today);
-    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) +
-        " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+    var localMin = Math.floor(nowMs / 60000) + (offsetMin || 0);
+    var day = Math.floor(localMin / 1440);
+    var mod = localMin - day * 1440;
+    var c = civilFromDays(day);
+    return c.y + "-" + pad2(c.m) + "-" + pad2(c.d) + " " +
+        pad2(Math.floor(mod / 60)) + ":" + pad2(mod % 60);
 }
 
 // 时长文案：按精度收敛，不出现「0 时」「0 分」
@@ -202,9 +222,9 @@ function dateTextOf(date, p, days, nowMs, mode, overdueMode) {
 
 // 轮播筛选用：2 = 已逾期，1 = 不足 24 小时且未逾期，0 = 其他（含无日期）
 // 判定口径与行内「逾期 / 临近」一致：有时间才比到毫秒，纯日期只认天数
-function dueKind(item, todayDay, nowMs) {
+function dueKind(item, todayDay, nowMs, offsetMin) {
     if (!item.date) return 0;
-    var p = scanDate(str(item.date));
+    var p = scanDate(str(item.date), offsetMin);
     if (p.day === null) return 0;
     var clockOk = p.clock && p.ms === p.ms && nowMs === nowMs;
     if (clockOk ? p.ms < nowMs : p.day < todayDay) return 2;
@@ -402,34 +422,41 @@ function monthParts(month) {
     return { y: parseInt(match[1], 10), m: parseInt(match[2], 10) };
 }
 
+// 日历只用纯整数：不调用 Date（宿主 QuickJS 的本地 Date 语义与系统不一致）
 function shiftMonth(month, delta) {
     var parts = monthParts(month) || { y: 2026, m: 12 };
-    var date = new Date(Date.UTC(parts.y, parts.m - 1 + delta, 1));
-    return date.getUTCFullYear() + "-" + pad2(date.getUTCMonth() + 1);
+    var total = parts.y * 12 + parts.m - 1 + delta;
+    var y = Math.floor(total / 12);
+    return y + "-" + pad2(total - y * 12 + 1);
 }
 
 function daysInMonth(month) {
     var parts = monthParts(month) || { y: 2026, m: 12 };
-    return new Date(Date.UTC(parts.y, parts.m, 0)).getUTCDate();
+    var m = parts.m;
+    if (m < 1 || m > 12) return 30;
+    if (m === 2) return parts.y % 4 === 0 && (parts.y % 100 !== 0 || parts.y % 400 === 0) ? 29 : 28;
+    return m === 4 || m === 6 || m === 9 || m === 11 ? 30 : 31;
 }
 
 function firstWeekday(month) {
     var parts = monthParts(month) || { y: 2026, m: 12 };
-    return new Date(Date.UTC(parts.y, parts.m - 1, 1)).getUTCDay();
+    // 1970-01-01 是周四(4)，dayNumber 是距该日的天数
+    var w = (dayNumber(parts.y, parts.m, 1) + 4) % 7;
+    return w < 0 ? w + 7 : w;
 }
 
-function defaultCalTime(nowMs, today) {
+function defaultCalTime(nowMs, today, offsetMin) {
     var parts = isNaN(nowMs) ? splitDateTime(str(today) + " 09:00", today)
-                             : splitDateTime(localNow(nowMs + 3600000, today), today);
+                             : splitDateTime(localNow(nowMs + 3600000, today, offsetMin), today);
     if (!parts.date) parts = { date: today, hour: 9, minute: 0, hasTime: true };
     parts.minute = 0;
     return parts;
 }
 
-function openCalendar(state, rawDate, target, today, nowMs) {
+function openCalendar(state, rawDate, target, today, nowMs, offsetMin) {
     var parts = splitDateTime(rawDate, today);
     if (!parts.date) {
-        var fallback = defaultCalTime(nowMs, today);
+        var fallback = defaultCalTime(nowMs, today, offsetMin);
         parts.date = fallback.date;
         parts.hour = fallback.hour;
         parts.minute = fallback.minute;
@@ -517,8 +544,13 @@ function compute(input) {
     var prevMenuId = str(state.menuId);
     var nowMs = parseInt(input.now, 10);
     if (isNaN(nowMs)) nowMs = Date.now();
+    // 宿主时间信息：tz.offset_minutes 为本地相对 UTC 的分钟偏移；倒计时、逾期、日历共用这一套
+    var tz = input.tz;
+    if (typeof tz === "string") { try { tz = JSON.parse(tz); } catch (e) { tz = null; } }
+    var offsetMin = tz && typeof tz === "object" ? parseInt(tz.offset_minutes, 10) : NaN;
+    if (isNaN(offsetMin)) offsetMin = 0;
     var today = str(input.today);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(today)) today = localNow(nowMs, today).slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(today)) today = localNow(nowMs, today, offsetMin).slice(0, 10);
 
     // 除「…」自身开关外，任何卡片操作都收起改动页
     if (id && id.indexOf("more-") !== 0 && id !== "close-menu") state.menuId = null;
@@ -565,12 +597,12 @@ function compute(input) {
             }
         }
     } else if (id === "cal-draft") {
-        openCalendar(state, state.draft.date, "draft", today, nowMs);
+        openCalendar(state, state.draft.date, "draft", today, nowMs, offsetMin);
         closePanels(state, "cal");
     } else if (id.indexOf("cal-item-") === 0) {
         var calItem = findTodo(state, id.slice(9));
         if (calItem) {
-            openCalendar(state, calItem.date, calItem.id, today, nowMs);
+            openCalendar(state, calItem.date, calItem.id, today, nowMs, offsetMin);
             closePanels(state, "cal");
         }
     } else if (state.cal && id === "cal-prev") {
@@ -693,7 +725,7 @@ function compute(input) {
     }
 
     return {
-        state: state, today: today, nowMs: nowMs,
+        state: state, today: today, nowMs: nowMs, offsetMin: offsetMin,
         countdownMode: countdownMode, soonMode: soonMode, overdueMode: overdueMode,
         colors: colors, maps: maps, statMode: statMode,
         carouselMode: carouselMode, carouselColor: carouselColor,
@@ -861,6 +893,7 @@ function render(result) {
     var state = result.state;
     var today = result.today;
     var nowMs = result.nowMs;
+    var offsetMin = result.offsetMin;
     var todayDay = result.todayDay;
     var countdownMode = result.countdownMode;
     var soonMode = result.soonMode;
@@ -1032,7 +1065,7 @@ function render(result) {
             rowNodes.push({ text: clean(item.name, 28), at: [40, y + 25], size: 14, fill: "#000000", max_width: 168, lines: 1, weight: 700 });
             if (item.date) {
                 // 一行只解析一次日期，供逾期判断、临近判断与文案共用
-                var p = scanDate(item.date);
+                var p = scanDate(item.date, offsetMin);
                 var days = p.day === null || todayDay === null ? null : p.day - todayDay;
                 var clockOk = p.clock && p.ms === p.ms && nowMs === nowMs;
                 var rowLate = clockOk ? p.ms < nowMs : (days !== null && days < 0);
@@ -1096,7 +1129,7 @@ function render(result) {
             if (carMode === "pinned" && !cit.pinned) continue;
             if (carMode === "color" && cit.color !== carKey) continue;
             if (carMode === "urgent" || carMode === "late") {
-                var kind = dueKind(cit, todayDay, nowMs);
+                var kind = dueKind(cit, todayDay, nowMs, offsetMin);
                 if (carMode === "late" ? kind !== 2 : kind === 0) continue;
             }
             carItems.push(cit);
