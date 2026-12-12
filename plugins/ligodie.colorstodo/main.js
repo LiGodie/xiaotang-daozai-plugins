@@ -401,13 +401,13 @@ function normalize(state, colors, maps) {
     return state;
 }
 
-// 关闭除 keep 以外的全部浮层，保证同一时刻只有一个
+// 关闭除 keep 以外的全部浮层，保证同一时刻只有一个；日历从改动页弹出，需保留编辑目标
 function closePanels(state, keep) {
     if (keep !== "picking") state.picking = false;
     if (keep !== "recolor") state.recolor = null;
     if (keep !== "cal") state.cal = null;
     if (keep !== "sortMenu") state.sortMenu = false;
-    if (keep !== "editing") state.editing = null;
+    if (keep !== "editing" && keep !== "cal") state.editing = null;
 }
 
 function resetDraft(state) {
@@ -485,6 +485,14 @@ function applyCalendar(state) {
     state.cal = null;
 }
 
+// 日历从编辑态弹出：确认/取消/清除后都保留编辑目标，并让草稿日期与它一致
+function endCalendar(state, target) {
+    state.cal = null;
+    if (target === "draft") return;
+    var item = state.editing ? findTodo(state, state.editing) : null;
+    if (item) state.draft.date = item.date;
+}
+
 // ---- 排序 ----
 // 把每组排序键压成一个数字再比较：200 条约 1500 次比较，每次只做两次数组取值和一次减法，
 // 避免在比较器里反复分支。val 统一加上偏移量变正数，day 上限约 2.93e6（9999 年）不会串到上一位。
@@ -554,6 +562,7 @@ function compute(input) {
 
     // 除「…」自身开关外，任何卡片操作都收起改动页
     if (id && id.indexOf("more-") !== 0 && id !== "close-menu") state.menuId = null;
+    var calTarget = state.cal ? state.cal.target : null;
 
     if (id.indexOf("more-") === 0) {
         var moreId = id.slice(5);
@@ -627,15 +636,16 @@ function compute(input) {
         state.cal.minute = (state.cal.minute + 55) % 60;
     } else if (state.cal && id === "cal-ok") {
         applyCalendar(state);
+        endCalendar(state, calTarget);
     } else if (state.cal && id === "cal-cancel") {
-        state.cal = null;
+        endCalendar(state, calTarget);
     } else if (state.cal && id === "cal-clear") {
-        if (state.cal.target === "draft") state.draft.date = "";
+        if (calTarget === "draft") state.draft.date = "";
         else {
-            var clearItem = findTodo(state, state.cal.target);
+            var clearItem = findTodo(state, calTarget);
             if (clearItem) clearItem.date = "";
         }
-        state.cal = null;
+        endCalendar(state, calTarget);
     } else if (id.indexOf("pick-") === 0) {
         var picked = findColor(colors, id.slice(5));
         if (picked && state.recolor) {
