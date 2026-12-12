@@ -12,16 +12,24 @@ var DEFAULT_COLORS = [
     { key: "c2", hex: COLOR_HEX.blue },
     { key: "c3", hex: COLOR_HEX.green }
 ];
-var MODES = ["smart", "color", "date", "added"];
-var MODE_LABEL = { smart: "置顶", color: "颜色", date: "日期", added: "添加" };
-var MODE_FULL = { smart: "置顶优先", color: "颜色优先", date: "日期优先", added: "添加顺序" };
+var MODES = ["smart", "color", "date", "added", "urgent"];
+var MODE_LABEL = { smart: "置顶", color: "颜色", date: "日期", added: "添加", urgent: "紧急" };
+var MODE_FULL = { smart: "置顶优先", color: "颜色优先", date: "日期优先", added: "添加顺序", urgent: "紧急度优先" };
 var WEEKDAYS = ["日", "一", "二", "三", "四", "五", "六"];
 
-var PAGE_SIZE = 25;      // 64 hit 上限：4 固定 + 2 翻页 + 2×25 = 56
+// 最坏 hit：3 页签 + 1 全部 + 8 色块 + 1 撤销 + 2 翻页 + 1 日期按钮 + 2×PAGE_SIZE = 64
+var PAGE_SIZE = 24;
+var FILTER_TOP = 44;     // 颜色筛选栏
+var LIST_TOP = 68;       // 列表起点（下移给筛选栏让位）
+var PAGER_TOP = 270;     // 翻页条
+var INPUT_TOP = 298;     // 输入区（须与 plugin.json 的 canvasFields 对齐）
+var CANVAS_H = 330;
+var NAME_MAX_W = 168;    // 行内名称可见宽
 var MAX_TODOS = 200;     // 远低于 storage 256 KiB，超限可在写入前当场拦截
 var CAROUSEL_PERIOD = 8; // 宿主每 8 秒切一张常驻画布
 var CAROUSEL_SLIDES = 32;
 var TEXT_BUDGET = 1700;  // 宿主限 2000 字（含 hover.hint），留 300 字余量
+var HINT_BUDGET = 500;   // 名称 hint 的总预算，按当页行数分摊；给常驻轮播留出文字额度
 var LIMIT_MSG = "已达 " + MAX_TODOS + " 条上限，未保存。草稿已保留，删掉一条可再添加";
 
 function str(value) {
@@ -31,6 +39,18 @@ function str(value) {
 function clean(value, max) {
     var s = str(value).trim();
     return s.length > max ? s.slice(0, max) : s;
+}
+
+// 按显示宽度截断并补省略号，末尾预留一个全角位；宿主仍会以 max_width 兜底
+function ellipsis(s, maxW, fullW) {
+    var out = "", w = 0, cut = false;
+    for (var i = 0; i < s.length; i++) {
+        var cw = s.charCodeAt(i) > 255 ? fullW : fullW * 0.57;
+        if (w + cw > maxW - fullW) { cut = true; break; }
+        w += cw;
+        out += s.charAt(i);
+    }
+    return cut ? out + "…" : out;
 }
 
 // 深拷贝：递归复制比 JSON 往返快（storage 是纯 JSON，语义等价）
@@ -181,29 +201,40 @@ function countdownText(milliseconds, isLeft) {
     return prefix + minutes + "分";
 }
 
-// 真实日期文案：12/25 或 12/25 14:00
-function dateOnlyText(date) {
-    var base = str(date).slice(5, 10).replace("-", "/");
-    if (!base || base.indexOf("/") < 0) return "";
-    var time = str(date).slice(11, 16);
+// 真实日期文案：同年 12/25 14:00；跨年补两位年份 27/01/08 08:30，避免与今年同月同日混淆
+function dateOnlyText(date, todayYear) {
+    var s = str(date);
+    if (s.length < 10 || s.charCodeAt(4) !== 45) return "";
+    var base = s.slice(5, 7) + "/" + s.slice(8, 10);
+    var y = dig(s, 0, 4);
+    if (todayYear && y >= 0 && y !== todayYear) base = pad2(y % 100) + "/" + base;
+    var time = s.slice(11, 16);
     return time ? base + " " + time : base;
+}
+
+// 底部日期按钮文案：同年 12-20 09:00；跨年 27-01-08 08:30
+function dateButtonText(date, todayYear) {
+    var s = str(date);
+    if (s.length < 10) return s;
+    var y = dig(s, 0, 4);
+    return (todayYear && y >= 0 && y !== todayYear ? pad2(y % 100) + "-" : "") + s.slice(5);
 }
 
 // 行内日期文案，p 为 scanDate 的结果，days 为与今天的天数差（null 表示算不出）
 // mode: window = 仅到期前 24 小时倒计时；all = 全部未到期日期倒计时；off = 不倒计时
 // overdueMode: highlight / normal = 显示「逾期N天」；actual = 给真实日期时间
-function dateTextOf(date, p, days, nowMs, mode, overdueMode) {
+function dateTextOf(date, p, days, nowMs, mode, overdueMode, todayYear) {
     var ms = p.ms;
     var clockOk = p.clock && ms === ms && nowMs === nowMs;
     var late = clockOk ? ms < nowMs : (days !== null && days < 0);
     if (late) {
-        if (overdueMode === "actual") return dateOnlyText(date);
+        if (overdueMode === "actual") return dateOnlyText(date, todayYear);
         if (clockOk && nowMs - ms < 86400000) return countdownText(nowMs - ms, false);
         if (clockOk) {
             var lateDays = days !== null && days < 0 ? -days : Math.floor((nowMs - ms) / 86400000);
             return "逾期" + lateDays + "天";
         }
-        return days !== null ? "逾期" + (-days) + "天" : dateOnlyText(date);
+        return days !== null ? "逾期" + (-days) + "天" : dateOnlyText(date, todayYear);
     }
     if (days === 0) {
         var todayClock = str(date).slice(11, 16);
@@ -214,10 +245,10 @@ function dateTextOf(date, p, days, nowMs, mode, overdueMode) {
     if (mode === "all") {
         if (clockOk) return countdownText(ms - nowMs, true);
         if (days !== null) return "剩 " + days + "天";
-        return dateOnlyText(date);
+        return dateOnlyText(date, todayYear);
     }
     if (days === 1) return "明天";
-    return dateOnlyText(date);
+    return dateOnlyText(date, todayYear);
 }
 
 // 轮播筛选用：2 = 已逾期，1 = 不足 24 小时且未逾期，0 = 其他（含无日期）
@@ -329,7 +360,9 @@ function defaultStorage() {
         sortTouched: false,
         page: 0,
         draft: { name: "", date: "" },
-        limitNotice: ""
+        limitNotice: "",
+        colorFilter: "",
+        undo: null
     };
 }
 
@@ -394,6 +427,21 @@ function normalize(state, colors, maps) {
     state.draft.name = clean(state.draft.name, 60);
     state.draft.date = clean(state.draft.date, 20);
     state.limitNotice = clean(state.limitNotice, 60);
+    state.colorFilter = str(state.colorFilter);
+    if (state.colorFilter && maps.index[state.colorFilter] === undefined) state.colorFilter = "";
+    // 撤销快照：只保留一次机会，字段脏或 id 已被占用就丢弃
+    state.undo = state.undo && typeof state.undo === "object" && !Array.isArray(state.undo) ? state.undo : null;
+    if (state.undo) {
+        state.undo.id = clean(state.undo.id, 20) || ("t" + (state.todos.length + 1));
+        state.undo.name = clean(state.undo.name, 60) || "待办";
+        state.undo.date = clean(state.undo.date, 20);
+        state.undo.color = resolveColorKey(maps, colors, state.undo.color, 0);
+        state.undo.pinned = !!state.undo.pinned;
+        state.undo.created = parseInt(state.undo.created, 10);
+        if (isNaN(state.undo.created)) state.undo.created = state.todos.length + 1;
+        state.undo.done_at = state.undo.done_at ? clean(state.undo.done_at, 10) : null;
+        if (byId[state.undo.id] !== undefined) state.undo = null;
+    }
     if (state.editing && !byId[state.editing]) state.editing = null;
     state.menuId = state.menuId ? clean(state.menuId, 20) : null;
     if (state.menuId && !byId[state.menuId]) state.menuId = null;
@@ -501,17 +549,26 @@ var SORT_VAL_BASE = 1000000;
 var SORT_COL_BASE = 4000000;
 var SORT_CREATED_CAP = 200000000;
 
-function sortedTodos(todos, mode, maps, todayDay) {
+function sortedTodos(todos, mode, maps, todayDay, nowMs, offsetMin) {
     var rows = [];
     for (var i = 0; i < todos.length; i++) {
         var item = todos[i];
-        var p = item.date ? scanDate(item.date) : NO_DATE;
+        var p = item.date ? scanDate(item.date, offsetMin) : NO_DATE;
         var day = p.day === null || todayDay === null ? null : p.day - todayDay;
         var val = (day === null ? 999999 : day) + SORT_VAL_BASE;
         var ci = maps.index[item.color];
         if (ci === undefined) ci = 999;
         var key;
-        if (mode === "date") key = val * 16 + ci;
+        if (mode === "urgent") {
+            // 紧急度：2 已逾期 → 1 不足 24 小时 → 0 其他；同档按到期时间升序，无日期垫底
+            var kind = 0;
+            if (p.day !== null) {
+                var ck = p.clock && p.ms === p.ms && nowMs === nowMs;
+                if (ck ? p.ms < nowMs : (todayDay !== null && p.day < todayDay)) kind = 2;
+                else if (ck && p.ms - nowMs < 86400000) kind = 1;
+            }
+            key = (2 - kind) * 10000000 + val; // 间隔 1e7 > val 上限 2e6，不串位
+        } else if (mode === "date") key = val * 16 + ci;
         else if (mode === "added") key = Math.min(item.created, SORT_CREATED_CAP) * SORT_COL_BASE + val;
         else key = ci * SORT_COL_BASE + val;
         rows.push([item.pinned ? 0 : 1, key, item.created, item]);
@@ -545,6 +602,7 @@ function compute(input) {
     if (["highlight", "normal", "actual"].indexOf(overdueMode) < 0) overdueMode = "normal";
     var soonMode = str(settings.countdown_soon);
     if (["highlight", "normal"].indexOf(soonMode) < 0) soonMode = "normal";
+    var pinnedTime = str(settings.pinned_time) === "show";
 
     var state = normalize(clone(input.storage) || defaultStorage(), colors, maps);
     var actionObj = input.action && typeof input.action === "object" ? input.action : {};
@@ -560,6 +618,13 @@ function compute(input) {
     if (isNaN(offsetMin)) offsetMin = 0;
     var today = str(input.today);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(today)) today = localNow(nowMs, today, offsetMin).slice(0, 10);
+
+    // 撤销只给一次：删除动作会重新生成快照，其余任意操作都让机会失效
+    var undoBefore = state.undo;
+    if (id && id !== "undo-delete" && id.indexOf("delete-") !== 0) {
+        state.undo = null;
+        if (undoBefore && str(state.limitNotice).indexOf("已删除") === 0) state.limitNotice = "";
+    }
 
     // 除「…」自身开关外，任何卡片操作都收起改动页
     if (id && id.indexOf("more-") !== 0 && id !== "close-menu") state.menuId = null;
@@ -722,10 +787,27 @@ function compute(input) {
         if (pinnedItem) pinnedItem.pinned = !pinnedItem.pinned;
     } else if (id.indexOf("delete-") === 0) {
         var deleteId = id.slice(7);
+        var deleted = findTodo(state, deleteId);
         state.todos = state.todos.filter(function (item) { return item.id !== deleteId; });
         if (state.editing === deleteId) state.editing = null;
         if (state.recolor === deleteId) state.recolor = null;
-        state.limitNotice = ""; // 腾出空间后不再需要上限提示
+        state.undo = deleted ? clone(deleted) : null;
+        state.limitNotice = deleted ? "已删除「" + clean(deleted.name, 8) + "」，点↩撤销" : "";
+    } else if (id === "undo-delete") {
+        if (state.undo && state.todos.length < MAX_TODOS) {
+            state.todos.push(state.undo);
+            state.undo = null;
+            state.limitNotice = "";
+        }
+    } else if (id === "filter-all") {
+        state.colorFilter = "";
+        state.page = 0;
+    } else if (id.indexOf("filter-") === 0) {
+        var filterKey = id.slice(7);
+        if (maps.index[filterKey] !== undefined) {
+            state.colorFilter = filterKey;
+            state.page = 0;
+        }
     } else if (id === "page-prev") {
         state.page = Math.max(0, (parseInt(state.page, 10) || 0) - 1);
     } else if (id === "page-next") {
@@ -750,6 +832,7 @@ function compute(input) {
         countdownMode: countdownMode, soonMode: soonMode, overdueMode: overdueMode,
         colors: colors, maps: maps, statMode: statMode,
         carouselMode: carouselMode, carouselColor: carouselColor,
+        pinnedTime: pinnedTime,
         todayDay: scanDate(today).day
     };
 }
@@ -875,14 +958,26 @@ function textChars(nodes) {
     return total;
 }
 
-// 轮播卡片文字量估算：只显示名称 ≤20，只算长度不解析日期
-function slideCost(item) {
-    return (clean(item.name, 20) || "待办").length;
+// 常驻项的日期/倒计时文案：仅当设置打开时生成，与行内同一套时间口径
+function pinnedTimeOf(item, result) {
+    if (!result.pinnedTime || !item.date) return "";
+    var p = scanDate(item.date, result.offsetMin);
+    var days = p.day === null || result.todayDay === null ? null : p.day - result.todayDay;
+    var ty = parseInt(str(result.today).slice(0, 4), 10);
+    return clean(dateTextOf(item.date, p, days, result.nowMs, result.countdownMode, "normal", ty), 16);
 }
 
-// 一张常驻小画布 = 一条待办（左侧色块 + 可横向滚动的名称；只显示待办内容，不显示日期/倒计时）
-function carouselSlide(item, index, colors, maps) {
+// 轮播卡片文字量估算：名称 ≤20（+ 可选的日期/倒计时），只算长度
+function slideCost(item, result) {
+    var t = pinnedTimeOf(item, result);
+    return (clean(item.name, 20) || "待办").length + (t ? t.length + 3 : 0);
+}
+
+// 一张常驻小画布 = 一条待办（左侧色块 + 可横向滚动的名称；默认不显示日期/倒计时）
+function carouselSlide(item, index, colors, maps, result) {
     var title = clean(item.name, 20) || "待办";
+    var t = pinnedTimeOf(item, result);
+    if (t) title += " · " + t;
     return {
         width: 150,
         fit_width: true,
@@ -925,6 +1020,8 @@ function render(result) {
     var overdueMode = result.overdueMode;
     var colors = result.colors;
     var maps = result.maps;
+    var todayYear = parseInt(today.slice(0, 4), 10);
+    if (isNaN(todayYear)) todayYear = 0;
 
     var active = [], done = [], pinnedCount = 0, todayDone = 0;
     for (var i = 0; i < state.todos.length; i++) {
@@ -943,7 +1040,11 @@ function render(result) {
             var x = str(a.done_at), y = str(b.done_at);
             return x < y ? 1 : (x > y ? -1 : 0);
         })
-        : sortedTodos(active, state.sortMode, maps, todayDay);
+        : sortedTodos(active, state.sortMode, maps, todayDay, nowMs, offsetMin);
+    if (state.colorFilter) {
+        var filterKeyNow = state.colorFilter;
+        list = list.filter(function (it) { return it.color === filterKeyNow; });
+    }
     var stat = result.statMode === "total" ? done.length : todayDone;
 
     var totalPages = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
@@ -955,7 +1056,7 @@ function render(result) {
 
     var fullMark = state.todos.length >= MAX_TODOS ? " · 已满" : "";
     var label = isDoneView
-        ? "已完成 " + done.length + " 项"
+        ? "已完成 " + done.length + " 项（累计）"
         : "待办 " + active.length + " 项" + (pinnedCount ? " · 置顶 " + pinnedCount : "") + fullMark;
 
     var status = {
@@ -997,14 +1098,44 @@ function render(result) {
         color: isDoneView ? "$muted" : "#E26663",
         hint: "查看待办"
     }));
-    nodes.push(tabNode("已完成 " + stat, 1, "view-done", {
+    var statTotal = result.statMode === "total";
+    nodes.push(tabNode((statTotal ? "累计完成 " : "今日完成 ") + stat, 1, "view-done", {
         fill: isDoneView ? "$card" : "$bg",
         color: isDoneView ? "#E26663" : "$muted",
-        hint: "查看已完成事项"
+        hint: statTotal ? "查看已完成事项（累计完成数）" : "查看已完成事项（今日完成数）"
     }));
     nodes.push(tabNode("排序:" + MODE_LABEL[state.sortMode], 2, "sortmenu", { hint: "选择排序方式" }));
 
-    var top = 44;
+    var top = LIST_TOP;
+
+    // 颜色筛选栏：只在列表页常驻；色块沿用设置的顺序，撤销按钮共用同一行右端
+    function filterNodes() {
+        var fNodes = [], fy = FILTER_TOP, fh = 20;
+        fNodes.push(buttonNode([6, fy, 34, fh], "全部", "filter-all", {
+            fill: state.colorFilter ? "$bg" : "$card",
+            stroke: state.colorFilter ? "$track" : "#E26663",
+            size: 10, r: 6, hint: "显示全部颜色"
+        }));
+        for (var fc = 0; fc < colors.length && fc < 8; fc++) {
+            var fx = 44 + fc * 34;
+            var on = state.colorFilter === colors[fc].key;
+            fNodes.push({
+                group: [
+                    { rect: [fx, fy + 1, 30, 18], r: 8, fill: colors[fc].hex,
+                      stroke: on ? "#E26663" : "$track", width: on ? 2 : 1 }
+                ],
+                hit: { action: "filter-" + colors[fc].key },
+                hover: { opacity: 0.85, hint: "只看第 " + (fc + 1) + " 个颜色" }
+            });
+        }
+        if (state.undo) {
+            fNodes.push(buttonNode([320, fy, 60, fh], "↩ 撤销", "undo-delete", {
+                fill: "#E26663", stroke: "#E26663", color: "#FFFFFF",
+                size: 10, r: 6, hint: "恢复刚删除的待办"
+            }));
+        }
+        return fNodes;
+    }
 
     // 只读预览：排序菜单与「…」改动页共用，左半显示当页前 5 行
     function previewRows(count) {
@@ -1012,7 +1143,7 @@ function render(result) {
             var pit = pageList[pv];
             var py = top + pv * 40;
             nodes.push({ rect: [4, py + 2, 186, 36], r: 10, fill: colorHex(maps, colors, pit.color, pv % colors.length) + "E6" });
-            nodes.push({ text: pit.name, at: [16, py + 25], size: 12, fill: "#000000", max_width: 168, lines: 1, weight: 700 });
+            nodes.push({ text: ellipsis(pit.name, 168, 12), at: [16, py + 25], size: 12, fill: "#000000", max_width: 168, lines: 1, weight: 700 });
         }
     }
 
@@ -1020,26 +1151,26 @@ function render(result) {
         nodes = nodes.concat(calendarNodes(state, today));
     } else if (state.sortMenu) {
         previewRows(Math.min(pageList.length, 5));
-        nodes.push({ rect: [194, 48, 187, 196], r: 12, fill: "$card", stroke: "$track", width: 1 });
-        nodes.push({ text: "选择排序方式", at: [206, 70], size: 12, weight: 700, fill: "$text", max_width: 163, lines: 1 });
+        nodes.push({ rect: [194, 44, 187, 202], r: 12, fill: "$card", stroke: "$track", width: 1 });
+        nodes.push({ text: "选择排序方式", at: [206, 64], size: 12, weight: 700, fill: "$text", max_width: 163, lines: 1 });
         for (var m = 0; m < MODES.length; m++) {
-            var mode = MODES[m], my = 80 + m * 34;
+            var mode = MODES[m], my = 74 + m * 30; // 5 档紧凑排列，仍在同一面板内
             var current = state.sortMode === mode;
             nodes.push({
                 group: [
-                    { rect: [202, my, 171, 30], r: 9, fill: current ? "$card" : "$bg", stroke: "$track", width: 1 },
-                    { text: MODE_FULL[mode], at: [212, my + 20], size: 11, fill: current ? "#E26663" : "$text", max_width: 151, lines: 1, weight: 700 }
+                    { rect: [202, my, 171, 26], r: 9, fill: current ? "$card" : "$bg", stroke: "$track", width: 1 },
+                    { text: MODE_FULL[mode], at: [212, my + 18], size: 11, fill: current ? "#E26663" : "$text", max_width: 151, lines: 1, weight: 700 }
                 ],
                 hit: { action: "setsort-" + mode },
                 hover: { opacity: 0.85, hint: MODE_FULL[mode] }
             });
         }
-        nodes.push(buttonNode([202, 216, 171, 24], "取消", "cancel-sort", { hint: "关闭" }));
+        nodes.push(buttonNode([202, 226, 171, 20], "取消", "cancel-sort", { hint: "关闭" }));
     } else if (state.picking || state.recolor) {
         var recolorItem = state.recolor ? findTodo(state, state.recolor) : null;
         var panelTitle = recolorItem ? "改颜色 · " + recolorItem.name : "选颜色 · " + state.draft.name;
         nodes.push({ rect: [6, 48, 375, 80], r: 12, fill: "$card", stroke: "$track", width: 1 });
-        nodes.push({ text: panelTitle, at: [18, 70], size: 12, fill: "$text", max_width: 285, lines: 1, weight: 700 });
+        nodes.push({ text: ellipsis(panelTitle, 285, 12), at: [18, 70], size: 12, fill: "$text", max_width: 285, lines: 1, weight: 700 });
         for (var c = 0; c < colors.length && c < 8; c++) {
             nodes.push({
                 group: [
@@ -1055,7 +1186,7 @@ function render(result) {
         if (menuItem) {
             previewRows(Math.min(pageList.length, 5));
             nodes.push({ rect: [194, 48, 187, 196], r: 12, fill: "$card", stroke: "$track", width: 1 });
-            nodes.push({ text: "操作 · " + menuItem.name, at: [206, 70], size: 12, weight: 700, fill: "$text", max_width: 163, lines: 1 });
+            nodes.push({ text: ellipsis("操作 · " + menuItem.name, 163, 12), at: [206, 70], size: 12, weight: 700, fill: "$text", max_width: 163, lines: 1 });
             var menuRows = [
                 { label: menuItem.pinned ? "取消置顶" : "置顶", action: "pin-" + menuItem.id },
                 { label: "改色", action: "recolor-" + menuItem.id },
@@ -1076,9 +1207,11 @@ function render(result) {
             nodes.push(buttonNode([202, 216, 171, 24], "取消", "close-menu", { hint: "关闭" }));
         }
     } else {
+        nodes = nodes.concat(filterNodes());
         var rowHeight = 40;
         var viewHeight = 200; // 整 5 行：228 会露出第 6 行上半截并被分页条压住
         var dateRight = 342; // 日期右缘：紧贴「…」按钮左侧
+        var hintCap = Math.floor(HINT_BUDGET / Math.max(1, pageList.length));
         var rowNodes = [];
         for (var r = 0; r < pageList.length; r++) {
             var item = pageList[r];
@@ -1086,8 +1219,15 @@ function render(result) {
             rowNodes.push({ rect: [4, y + 2, 379, 36], r: 10, fill: "$card", stroke: "$track", width: 1 });
             rowNodes.push({ rect: [4, y + 2, 379, 36], r: 10, fill: colorHex(maps, colors, item.color, r % colors.length) + "E6" });
             rowNodes.push(markNode(item, y, isDoneView));
-            // 名称只画到可见宽度的两倍：更长部分宿主本就会裁，而「画布文字 ≤2000 字」是硬限制
-            rowNodes.push({ text: clean(item.name, 28), at: [40, y + 25], size: 14, fill: "#000000", max_width: 168, lines: 1, weight: 700 });
+            // 名称按可见宽度截断并补省略号；被截时 hover.hint 放全文（计入 2000 字预算）
+            var fullName = str(item.name);
+            var shownName = ellipsis(fullName, NAME_MAX_W, 14);
+            var nameNode = { text: shownName, at: [40, y + 25], size: 14, fill: "#000000", max_width: NAME_MAX_W, lines: 1, weight: 700 };
+            if (shownName !== fullName) {
+                var hint = fullName.slice(0, hintCap);
+                nameNode.hover = { hint: hint.length < fullName.length ? hint + "…" : hint };
+            }
+            rowNodes.push(nameNode);
             if (item.date) {
                 // 一行只解析一次日期，供逾期判断、临近判断与文案共用
                 var p = scanDate(item.date, offsetMin);
@@ -1099,9 +1239,9 @@ function render(result) {
                 var soon = !isDoneView && !rowLate && clockOk &&
                     countdownMode !== "off" && p.ms - nowMs < 86400000;
                 var highlighted = (late && overdueMode === "highlight") || (soon && soonMode === "highlight");
-                var text = dateTextOf(item.date, p, days, nowMs, countdownMode, isDoneView ? "actual" : overdueMode);
-                // 日期贴「…」左侧：右缘固定，按文字长度向左展开；药丸 24 高，与 40 高行同一中线
-                var pillW = Math.min(96, pillWidth(text));
+                var text = dateTextOf(item.date, p, days, nowMs, countdownMode, isDoneView ? "actual" : overdueMode, todayYear);
+                // 日期贴「…」左侧：右缘固定，按文字长度向左展开；上限 110 容得下跨年带年份的文案
+                var pillW = Math.min(110, pillWidth(text));
                 var pillX = dateRight - pillW;
                 if (highlighted) {
                     rowNodes.push({ rect: [pillX, y + 8, pillW, 24], r: 12, fill: "#FFFFFFCC" });
@@ -1118,22 +1258,23 @@ function render(result) {
             clip: [0, top, 387, viewHeight],
             scroll: { axis: "y", content: Math.max(viewHeight, top + pageList.length * rowHeight) }
         });
-        if (totalPages > 1) {
+        if (totalPages > 1 || state.colorFilter) {
+            // 筛选态即使只有一页也显示状态文字，让用户知道当前不是全量
             nodes.push({
-                text: (page + 1) + "/" + totalPages + " 页 · 共 " + list.length + " 项",
-                at: [10, 264], size: 9, fill: "$muted", max_width: 230, lines: 1, weight: 700
+                text: (page + 1) + "/" + totalPages + " 页 · 共 " + list.length + " 项" + (state.colorFilter ? "（已筛选）" : ""),
+                at: [10, PAGER_TOP + 16], size: 9, fill: "$muted", max_width: 230, lines: 1, weight: 700
             });
-            if (page > 0) nodes.push(buttonNode([262, 246, 56, 24], "上一页", "page-prev", { hint: "上一页" }));
-            if (page < totalPages - 1) nodes.push(buttonNode([324, 246, 56, 24], "下一页", "page-next", { hint: "下一页" }));
+            if (page > 0) nodes.push(buttonNode([262, PAGER_TOP, 56, 24], "上一页", "page-prev", { hint: "上一页" }));
+            if (page < totalPages - 1) nodes.push(buttonNode([324, PAGER_TOP, 56, 24], "下一页", "page-next", { hint: "下一页" }));
         }
     }
 
     if (!state.cal) {
-        nodes.push({ rect: [6, 278, 240, 28], r: 8, fill: "$card", stroke: "$track", width: 1 });
+        nodes.push({ rect: [6, INPUT_TOP, 240, 28], r: 8, fill: "$card", stroke: "$track", width: 1 });
         nodes.push({
             group: [
-                { rect: [252, 278, 129, 28], r: 8, fill: "$card", stroke: "$track", width: 1 },
-                { text: state.draft.date ? state.draft.date.slice(5) : (state.editing ? "改日期" : "日期/时间"), at: [263, 296], size: 11, fill: state.draft.date ? "$text" : "$muted", max_width: 106, lines: 1, weight: 700 }
+                { rect: [252, INPUT_TOP, 129, 28], r: 8, fill: "$card", stroke: "$track", width: 1 },
+                { text: state.draft.date ? dateButtonText(state.draft.date, todayYear) : (state.editing ? "改日期" : "日期/时间"), at: [263, INPUT_TOP + 18], size: 11, fill: state.draft.date ? "$text" : "$muted", max_width: 106, lines: 1, weight: 700 }
             ],
             // 编辑态复用这个按钮改「当前编辑那条」的日期，不额外占 hit
             hit: { action: state.editing ? "cal-item-" + state.editing : "cal-draft" },
@@ -1148,7 +1289,7 @@ function render(result) {
     var carKey = colors.length ? colors[Math.min(carColor - 1, colors.length - 1)].key : "";
     var carItems = [];
     if (carMode !== "off") {
-        var carBase = isDoneView ? sortedTodos(active, state.sortMode, maps, todayDay) : list;
+        var carBase = isDoneView ? sortedTodos(active, state.sortMode, maps, todayDay, nowMs, offsetMin) : list;
         for (var ci = 0; ci < carBase.length; ci++) {
             var cit = carBase[ci];
             if (carMode === "pinned" && !cit.pinned) continue;
@@ -1167,7 +1308,7 @@ function render(result) {
     var carBatch = CAROUSEL_SLIDES;
     if (carItems.length) {
         var costSum = 0;
-        for (var csi = 0; csi < carItems.length; csi++) costSum += slideCost(carItems[csi]);
+        for (var csi = 0; csi < carItems.length; csi++) costSum += slideCost(carItems[csi], result);
         var fitByText = Math.floor((TEXT_BUDGET - baseChars) / (Math.ceil(costSum / carItems.length) || 1));
         if (fitByText < carBatch) carBatch = fitByText > 0 ? fitByText : 0;
     }
@@ -1183,7 +1324,7 @@ function render(result) {
             var fits = 0;
             var usedChars = baseChars;
             for (var fi = 0; fi < picked.length; fi++) {
-                var fitCost = slideCost(picked[fi]);
+                var fitCost = slideCost(picked[fi], result);
                 if (usedChars + fitCost > TEXT_BUDGET) break;
                 usedChars += fitCost;
                 fits++;
@@ -1200,13 +1341,13 @@ function render(result) {
 
     var out = {
         status: status,
-        canvas: { height: 312, nodes: nodes },
+        canvas: { height: CANVAS_H, nodes: nodes },
         storage: state
     };
     if (carSlides.length) {
         var carCanvases = [];
         for (var si = 0; si < carSlides.length; si++) {
-            carCanvases.push(carouselSlide(carSlides[si], si, colors, maps));
+            carCanvases.push(carouselSlide(carSlides[si], si, colors, maps, result));
         }
         out.pinned = { canvas: carCanvases.length === 1 ? carCanvases[0] : carCanvases };
         if (carNext) out.next_refresh_at = carNext;

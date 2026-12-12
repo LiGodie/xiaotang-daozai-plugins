@@ -36,7 +36,7 @@
     },
     {
       "key": "stat_mode",
-      "label": "标题「已完成」右侧统计口径",
+      "label": "「已完成」页签的数字口径",
       "type": "choice",
       "default": "today",
       "choices": [
@@ -91,6 +91,16 @@
       ]
     },
     {
+      "key": "pinned_time",
+      "label": "常驻项是否显示日期/倒计时",
+      "type": "choice",
+      "default": "off",
+      "choices": [
+        { "value": "off", "label": "不显示（只显示待办内容）" },
+        { "value": "show", "label": "显示日期/倒计时" }
+      ]
+    },
+    {
       "key": "carousel_color",
       "label": "轮播颜色序号（1–8，按上方颜色顺序）",
       "type": "number",
@@ -105,7 +115,7 @@
       { "type": "canvas" }
     ],
     "canvasFields": [
-      { "key": "name", "rect": [6, 278, 240, 28], "placeholder": "写点什么，回车添加…", "action": "add" }
+      { "key": "name", "rect": [6, 298, 240, 28], "placeholder": "写点什么，回车添加…", "action": "add" }
     ],
     "style": {
       "accent": "#E26663",
