@@ -401,13 +401,14 @@ function normalize(state, colors, maps) {
     return state;
 }
 
-// 关闭除 keep 以外的全部浮层，保证同一时刻只有一个；日历从改动页弹出，需保留编辑目标
+// 关闭除 keep 以外的全部浮层，保证同一时刻只有一个。
+// editing 是「编辑目标」不是浮层：只有显式的保存/放弃/删除/完成才清，任意面板开关都不碰它
 function closePanels(state, keep) {
     if (keep !== "picking") state.picking = false;
     if (keep !== "recolor") state.recolor = null;
     if (keep !== "cal") state.cal = null;
     if (keep !== "sortMenu") state.sortMenu = false;
-    if (keep !== "editing" && keep !== "cal") state.editing = null;
+    if (keep !== "menuId") state.menuId = null;
 }
 
 function resetDraft(state) {
@@ -670,15 +671,19 @@ function compute(input) {
                     done_at: null
                 });
                 state.picking = false;
+                state.editing = null; // 选色新增与编辑态互斥，异常并存时以新增为准
                 resetDraft(state);
                 state.limitNotice = "";
                 state.view = "active";
             }
         }
     } else if (id === "cancel-pick") {
+        // 编辑态下改色/选色面板被取消：草稿要恢复到编辑目标，不能清空成「看起来在新增」
+        var cancelEdit = state.editing ? findTodo(state, state.editing) : null;
         state.picking = false;
         state.recolor = null;
-        resetDraft(state);
+        if (cancelEdit) state.draft = { name: cancelEdit.name, date: cancelEdit.date };
+        else resetDraft(state);
     } else if (id === "sortmenu") {
         state.sortMenu = true;
         closePanels(state, "sortMenu");
@@ -701,7 +706,7 @@ function compute(input) {
         // 切页签不动编辑态：切回来还能接着改
         state.view = id === "view-done" ? "done"
             : (id === "view-active" ? "active" : (state.view === "active" ? "done" : "active"));
-        closePanels(state, "editing");
+        closePanels(state);
     } else if (id.indexOf("done-") === 0) {
         var doneItem = findTodo(state, id.slice(5));
         if (doneItem) {
@@ -733,6 +738,12 @@ function compute(input) {
             state.draft = { name: editItem.name, date: editItem.date };
         }
     }
+
+    // 动作可能删掉浮层指向的目标：当场收敛引用，不等下一次 refresh 自愈
+    if (state.cal && state.cal.target !== "draft" && !findTodo(state, state.cal.target)) state.cal = null;
+    if (state.menuId && !findTodo(state, state.menuId)) state.menuId = null;
+    if (state.recolor && !findTodo(state, state.recolor)) state.recolor = null;
+    if (state.editing && !findTodo(state, state.editing)) state.editing = null;
 
     return {
         state: state, today: today, nowMs: nowMs, offsetMin: offsetMin,
@@ -896,6 +907,10 @@ function summaryOf(state, isDoneView) {
     if (state.recolor) return "点颜色修改标签，点取消返回";
     if (state.picking) return "选一个颜色即可添加，或点取消";
     if (state.menuId) return "右侧选择操作，点取消返回";
+    if (state.editing) {
+        var editingItem = findTodo(state, state.editing);
+        return "正在编辑：" + clean(editingItem ? editingItem.name : "", 16) + " · 回车保存，清空回车放弃";
+    }
     return isDoneView ? "点↩取消完成；点…管理这条" : "回车添加 → 选色 · 勾完成 · 点…置顶/改色/编辑/删除";
 }
 
@@ -1118,7 +1133,7 @@ function render(result) {
         nodes.push({
             group: [
                 { rect: [252, 278, 129, 28], r: 8, fill: "$card", stroke: "$track", width: 1 },
-                { text: state.draft.date ? state.draft.date.slice(5) : "日期/时间", at: [263, 296], size: 11, fill: state.draft.date ? "$text" : "$muted", max_width: 106, lines: 1, weight: 700 }
+                { text: state.draft.date ? state.draft.date.slice(5) : (state.editing ? "改日期" : "日期/时间"), at: [263, 296], size: 11, fill: state.draft.date ? "$text" : "$muted", max_width: 106, lines: 1, weight: 700 }
             ],
             // 编辑态复用这个按钮改「当前编辑那条」的日期，不额外占 hit
             hit: { action: state.editing ? "cal-item-" + state.editing : "cal-draft" },
