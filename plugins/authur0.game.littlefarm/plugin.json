@@ -1,0 +1,104 @@
+{
+  "id": "authur0.game.littlefarm",
+  "name": "岛上放置：小牧场",
+  "titleAccent": "小牧场",
+  "author": "authur-0",
+  "version": "1.0.8",
+  "api": 1,
+  "runtime": "js",
+  "entry": "main.js",
+  "cover": "cover.png",
+  "owner": "status",
+  "capabilities": [
+    "status.page",
+    "status.canvas",
+    "action",
+    "settings",
+    "storage",
+    "timer",
+    "island.pinned",
+    "notice"
+  ],
+  "data": [
+    "game.json"
+  ],
+  "navigationIcon": {
+    "path": "M4 20V11 M8 20V11 M12 20V11 M16 20V11 M20 20V11 M3 11H21 M3 15H21 M6 8V6 Q7 5 8 6 M14 8V6 Q15 5 16 6",
+    "background": "#5E9E6B"
+  },
+  "statusLayout": {
+    "components": [
+      {
+        "type": "canvas"
+      }
+    ],
+    "style": {
+      "accent": "#5E9E6B",
+      "density": "comfortable",
+      "surface": "card",
+      "emphasis": "normal",
+      "icon": "chart"
+    }
+  },
+  "dataVersion": 1,
+  "permissions": {},
+  "settings": [
+    {
+      "key": "farm_name",
+      "label": "牧场名字",
+      "type": "text",
+      "default": "岛上放置：小牧场"
+    },
+    {
+      "key": "pace",
+      "label": "节奏",
+      "type": "choice",
+      "default": "normal",
+      "choices": [
+        {
+          "value": "easy",
+          "label": "悠闲 · 生长快 25%"
+        },
+        {
+          "value": "normal",
+          "label": "标准 · 原味节奏"
+        },
+        {
+          "value": "hard",
+          "label": "慢耕 · 生长慢但售价 +30%"
+        }
+      ]
+    },
+    {
+      "key": "notify",
+      "label": "成熟与访客消息提醒",
+      "type": "switch",
+      "default": "true"
+    },
+    {
+      "key": "offline",
+      "label": "离线结算上限",
+      "type": "choice",
+      "default": "24h",
+      "choices": [
+        {
+          "value": "6h",
+          "label": "6 小时"
+        },
+        {
+          "value": "24h",
+          "label": "24 小时"
+        },
+        {
+          "value": "72h",
+          "label": "3 天"
+        },
+        {
+          "value": "7d",
+          "label": "7 天"
+        }
+      ]
+    }
+  ],
+  "refreshSeconds": 60
+}

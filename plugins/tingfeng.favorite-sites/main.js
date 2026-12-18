@@ -29,10 +29,15 @@ function siteCanvas(sites, page) {
         const index = page * PAGE_SIZE + offset;
         const y = 3 + offset * 33;
         const target = parseLink(site.url);
+        // Keep invalid host actions copy-only so one legacy favorite cannot invalidate the canvas.
+        const host = /^https:\/\/([a-z0-9.-]+)(?:[/?#]|$)/i.exec(site.url)?.[1].toLowerCase();
+        const canOpen = !!host && !/\.(?:local|localhost|[0-9]+|0x[0-9a-f]*)$/.test(host) &&
+            host.split(".").every(label => !label.startsWith("xn--") &&
+                /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
         // 画布宽 387，记录宽 314，左右各留 36.5；三个命中区域互不重叠。
         nodes.push(
             { rect: [36.5, y, 314, 30], r: 7, fill: "$card" },
-            { rect: [36.5, y, 248, 30], fill: "#00000000", hit: target.direct ? { open: site.url } : { copy: site.url }, hover: { hint: target.direct ? "打开网站" : "复制网址" } },
+            { rect: [36.5, y, 248, 30], fill: "#00000000", hit: canOpen ? { open: site.url } : { copy: site.url }, hover: { hint: canOpen ? (target.direct ? "直接打开网站" : "点击后在岛内确认打开") : "复制网址" } },
             { text: site.name, at: [49, y + 20], size: 12, weight: 600, fill: "$text", max_width: 62, lines: 1 },
             { text: site.url, at: [119, y + 20], size: 11, fill: "$muted", max_width: 156, lines: 1 },
             { rect: [287, y + 1, 28, 28], fill: "#00000000", hit: { action: "edit-" + index }, hover: { hint: "修改网站" } },

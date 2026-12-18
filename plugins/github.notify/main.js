@@ -71,6 +71,46 @@ const T_ROW = 12;     // 行主信息
 const T_META = 10;    // 行次信息、时间、计数
 const T_BTN = 10;     // 按钮文字
 
+// 十六进制颜色加透明度（#RRGGBB + alpha）；主题令牌（$xxx）无法追加 alpha，原样返回
+function withAlpha(hex, a) {
+  const m = /^#([0-9a-fA-F]{6})$/.exec(String(hex || ""));
+  if (!m) return hex;
+  const v = Math.max(0, Math.min(255, Math.round(a * 255)));
+  return hex + v.toString(16).padStart(2, "0");
+}
+// 彩色小胶囊（原因 / 增量）：返回 [底, 字] 两个平级节点，baseline 为文字基线 y。
+// 垂直模型与 buttonNodes 一致（baseline = 矩形中心 + 4），避免小字在底色里下沉。
+function chipNodes(x, baseline, label, color, size) {
+  const fs = size || 9;
+  const w = textW(label, fs) + 12;
+  const h = fs + 6;
+  const y = Math.round(baseline - h / 2 - 4);
+  return [
+    rect(x, y, w, h, 4, withAlpha(color, 0.15)),
+    text(label, x + 6, baseline, fs, { weight: 700, fill: color })
+  ];
+}
+// 统一按钮：primary 实心品牌色 / soft 浅色强调 / 默认卡片底；disabled 时不挂热区
+function buttonNodes(x, y, w, label, hit, opt) {
+  opt = opt || {};
+  const h = opt.h || 24;
+  const fs = opt.size || 9;
+  const enabled = opt.enabled !== false;
+  const fill = !enabled ? "$track"
+    : opt.primary ? ACCENT
+      : opt.soft ? withAlpha(ACCENT, 0.12) : "$card";
+  const hoverFill = opt.primary ? "#5B34A8" : "$track";
+  const baseOpt = {};
+  if (enabled && hit) { baseOpt.hover = { fill: hoverFill }; baseOpt.hit = hit; }
+  const nodes = [rect(x, y, w, h, opt.r || 7, fill, baseOpt)];
+  nodes.push(text(label, x + w / 2, y + h / 2 + 4, fs, {
+    align: "center",
+    weight: 600,
+    fill: !enabled ? "$dim" : opt.primary ? "#FFFFFF" : (opt.color || "$text")
+  }));
+  return nodes;
+}
+
 function clip(s, n) {
   const arr = [...String(s ?? "").replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim()];
   return arr.length <= n ? arr.join("") : arr.slice(0, n - 1).join("") + "…";
@@ -101,6 +141,23 @@ function wrapWidth(s, size, maxWidth) {
   }
   if (cur) lines.push(cur);
   return lines.slice(0, 4);
+}
+// 悬停详情浮层：宿主对超长的一「行」会直接截断（不会自动折行），这里按浮层估算宽度
+// 先折成多行，超过 maxLines 时在末行加省略号。宿主约束：details 1–10 行、每行 ≤96 字。
+const HOVER_LINE_W = 300;
+function hoverLines(v, maxLines) {
+  const text = singleLine(v);
+  if (!text) return [];
+  const size = 9;
+  const limit = Math.max(1, maxLines || 2);
+  const wrapped = wrapWidth(text, size, HOVER_LINE_W);
+  if (wrapped.length <= limit) return wrapped.slice(0, limit);
+  const out = wrapped.slice(0, limit);
+  let last = out[limit - 1] || "";
+  const budget = HOVER_LINE_W - textW("…", size);
+  while (last && textW(last, size) > budget) last = [...last].slice(0, -1).join("");
+  out[limit - 1] = (last || "") + "…";
+  return out;
 }
 function singleLine(v) {
   return String(v ?? "")
@@ -218,20 +275,74 @@ function num(n) {
 // 通知接口只认经典令牌（notifications 作用域）：细粒度令牌会返回
 // 「Resource not accessible by personal access token」。这条 403 在通知和仓库两个接口都会出现，
 // 所以文案不写死某一个接口，交给画布里的两步指引去说清勾哪个 scope。
+// 限流（含以 403 出现的 rate limit / 风控）：这是暂时状态，绝不能当成撤权去清缓存。
+function isRateLimitText(m) {
+  return /rate limit|too many requests|secondary rate|abuse detection|requests per (hour|minute)|retry-after|请求过于频繁|触发了?限流|访问频率过高/i.test(m);
+}
+// 明确的令牌失效 / 未授权：换令牌前不可能恢复，可以清旧身份数据。
+function isBadTokenText(m) {
+  return /bad credentials|unauthorized|invalid (token|credential|authentication)|token (expired|revoked|invalid)|authentication failed|requires authentication|令牌无效|令牌已过期|未授权/i.test(m);
+}
+// 必须是 GitHub 给出的「具体授权范围 / 资源不可访问 / SSO 未授权」文案。
+// 裸 "forbidden" / 只有状态码不算证据——那可能只是限流或风控，按推断 scope? 处理。
+function isScopeText(m) {
+  return /not accessible by personal access token|resource not accessible|requires?[^\n]{0,40}scope|missing[^\n]{0,30}scope|insufficient[^\n]{0,40}(permission|scope)|does not have[^\n]{0,40}permission|must grant[^\n]{0,30}scope|granted[^\n]{0,20}scope|SAML|single sign-on|权限不足|缺少[^\n]{0,16}权限/i.test(m);
+}
 function friendlyError(msg) {
   const m = String(msg || "");
-  if (/not accessible by personal access token|resource not accessible/i.test(m)) {
+  // 顺序：限流最优先（限流常以 403 出现），再到令牌失效、明确的授权范围问题。
+  if (isRateLimitText(m) || /\b429\b/.test(m)) {
+    return { msg: "请求过于频繁，稍后自动重试，本地列表先保留", kind: "network" };
+  }
+  if (isBadTokenText(m) || /\b401\b/.test(m)) {
+    return { msg: "令牌无效或已过期，请重新授权", kind: "token" };
+  }
+  if (isScopeText(m)) {
     return { msg: "令牌缺少所需权限：经典令牌要勾 notifications（读通知）、repo（读私有仓库）", kind: "scope" };
   }
-  if (/bad credentials/i.test(m)) return { msg: "令牌无效，请检查 GitHub 令牌", kind: "token" };
-  // 宿主有时只回一句状态码（"403 Forbidden" / "HTTP 401"），没有 GitHub 的正文。
-  // 先认 429 / rate limit，再认 401 / 403——限流也会以 403 出现，顺序反了会误判成缺权限。
-  if (/\b429\b|too many requests/i.test(m)) return { msg: "请求过于频繁，稍后再试", kind: "network" };
-  if (/rate limit/i.test(m)) return { msg: "请求过于频繁，稍后再试", kind: "network" };
-  if (/\b401\b|unauthorized/i.test(m)) return { msg: "令牌无效，请检查 GitHub 令牌", kind: "token" };
-  if (/\b403\b|forbidden/i.test(m)) return { msg: "令牌缺少所需权限：经典令牌要勾 notifications（读通知）、repo（读私有仓库）", kind: "scope" };
-  if (/not found/i.test(m)) return { msg: "请求地址不存在", kind: "network" };
+  // 只有 403 / forbidden 状态、没有更具体的正文：可能缺 scope，也可能是暂时限流或风控。
+  // 标成推断的 scope?：可以给权限指引，但不清缓存、不清已见基线、不清上次成功时间，等下一轮重试。
+  if (/\b403\b|forbidden/i.test(m)) {
+    return { msg: "接口暂时拒绝了请求：可能是令牌权限不足（通知需 notifications、仓库需 repo），也可能是暂时限流，稍后自动重试", kind: "scope?" };
+  }
+  if (/\b404\b|not found/i.test(m)) return { msg: "请求地址不存在", kind: "network" };
   return { msg: m, kind: "" };
+}
+// 宿主 0.6.75 起，取数失败会在 source.reason 里给出结构化原因：
+// {kind:"http_status",code:403}，或表示 DNS / 超时 / 连接失败的 kind。
+// 有它就不用再从 message 文本里猜——以前 403 分不清是缺 scope 还是限流。
+function sourceReason(src) {
+  const r = src && src.reason;
+  if (!r || typeof r !== "object") return null;
+  return { kind: singleLine(r.kind), code: Number(r.code) || 0 };
+}
+function reasonError(r, serverMsg) {
+  if (!r) return null;
+  const m = String(serverMsg || "");
+  if (r.kind === "http_status") {
+    // 结构化状态码也要结合响应正文：宿主可能只给 {kind:"http_status",code:403}，
+    // 但限流原因在 message / text 里。顺序与 friendlyError 保持一致。
+    if (r.code === 429 || isRateLimitText(m)) {
+      return { msg: "请求过于频繁，稍后自动重试，本地列表先保留", kind: "network" };
+    }
+    if (r.code === 401 || isBadTokenText(m)) {
+      return { msg: "令牌无效或已过期，请重新授权", kind: "token" };
+    }
+    if (r.code === 403) {
+      // 只有正文明确是授权范围 / 资源不可访问 / 撤权类问题，才按确认 scope 处理（会清旧数据）。
+      if (isScopeText(m)) {
+        return { msg: "令牌缺少所需权限：经典令牌要勾 notifications（读通知）、repo（读私有仓库）", kind: "scope" };
+      }
+      // 其余 403（含无正文、限流文案未被上面截获、风控等）一律是推断 scope?：
+      // 给权限与重试指引，但保留缓存 / 基线 / 成功时间，等宿主下一轮重试。
+      return { msg: "接口暂时拒绝了请求：可能是令牌权限不足（通知需 notifications、仓库需 repo），也可能是暂时限流，稍后自动重试", kind: "scope?" };
+    }
+    if (r.code === 404) return { msg: "请求地址不存在", kind: "network" };
+    return { msg: "GitHub 返回 HTTP " + r.code + "，稍后自动重试", kind: "network" };
+  }
+  if (/timeout/i.test(r.kind)) return { msg: "请求超时，检查网络或代理", kind: "network" };
+  if (/dns|connect|resolve|address/i.test(r.kind)) return { msg: "无法连接 api.github.com，检查网络或代理", kind: "network" };
+  return { msg: "网络异常，宿主会自动重试", kind: "network" };
 }
 // 通知 → 网页链接：能拼具体页面就拼，认不出的类型一律回仓库页（回退永远是能打开的那个）。
 // 不能拿 API 地址直接替换字符串：/pulls/ → /pull/ 会误伤仓库名叫 pulls 的情况，
@@ -297,22 +408,6 @@ function localParts(ms, off) {
     h: d.getUTCHours(), mi: d.getUTCMinutes(), s: d.getUTCSeconds()
   };
 }
-// 上次成功取到数据的时刻：精确到秒，让「点刷新后时间有没有跳」可以直接当判据；
-// 跨天时补上「月-日」，不然只看到 21:52 分不清是今天还是前天。
-function stampOf(ms, now, off) {
-  const t = Number(ms);
-  if (!Number.isFinite(t) || t <= 0) return "";
-  const o = Number.isFinite(Number(off)) ? Number(off) : tzOffsetOf(null);
-  const d = localParts(t, o);
-  const cur = localParts(Number(now) || Date.now(), o);
-  const hh = String(d.h).padStart(2, "0");
-  const mm = String(d.mi).padStart(2, "0");
-  const ss = String(d.s).padStart(2, "0");
-  const sameDay = d.y === cur.y && d.mo === cur.mo && d.d === cur.d;
-  const day = sameDay ? "" : String(d.mo + 1).padStart(2, "0") + "-" + String(d.d).padStart(2, "0") + " ";
-  return day + hh + ":" + mm + ":" + ss;
-}
-
 function parseNotifs(src) {
   if (!src || typeof src.text !== "string" || !src.text.trim()) return { items: [], message: "" };
   let json;
@@ -408,6 +503,8 @@ function collect(input) {
   let all = [];
   let error = "";
   let errorKind = "";
+  // 宿主给了结构化 reason 时，说明失败原因已经确定，后面那段「两路互推」不能再改写它
+  let notifReasoned = false;
   if (nSrc.status === "ready") {
     const notifBody = typeof nSrc.text === "string" && nSrc.text.trim() !== "";
     const p = parseNotifs(nSrc);
@@ -435,12 +532,22 @@ function collect(input) {
   } else {
     const p = parseNotifs(nSrc);
     const nMsg = srcMessage(nSrc);
+    const serverMsg = p.message || nMsg;
+    const fe = serverMsg ? friendlyError(serverMsg) : null;
+    const rr = reasonError(sourceReason(nSrc), serverMsg);
+    // 具体服务端文案优先于纯状态码推断；两者都没有时才按普通网络抖动兜底。
+    const picked = (fe && fe.kind) ? fe : rr;
     if (p.items.length) {
       allRaw = p.items;
+      // 离线但正文里还带着数据：照常展示，同时把宿主给的原因记下来
+      if (picked) { error = picked.msg; errorKind = picked.kind; notifReasoned = true; }
+    } else if (picked) {
+      error = picked.msg; errorKind = picked.kind; notifReasoned = true;
+    } else if (fe && fe.msg) {
+      // 有一句看不懂的正文：保留原文案，但不当成「已确认原因」，仍允许另一路反推
+      error = fe.msg; errorKind = "network";
     } else {
-      const fe = friendlyError(p.message || nMsg);
-      error = fe.msg || "网络异常，宿主会自动重试";
-      errorKind = fe.kind || "network";
+      error = "网络异常，宿主会自动重试"; errorKind = "network";
     }
   }
   // 过滤影响列表与系统提醒（关掉的类型不打扰），但不影响 seen 基线：
@@ -468,6 +575,7 @@ function collect(input) {
   let repos = [];
   let repoError = "";
   let repoErrorKind = "";
+  let repoReasoned = false;
   if (rSrc.status === "ready") {
     const repoBody = typeof rSrc.text === "string" && rSrc.text.trim() !== "";
     const p = parseRepos(rSrc);
@@ -494,7 +602,13 @@ function collect(input) {
   } else if (rSrc.status) {
     const p = parseRepos(rSrc);
     repos = p.items;
-    if (!repos.length) { repoError = "网络异常，宿主会自动重试"; repoErrorKind = "network"; }
+    const rMsg = srcMessage(rSrc);
+    const serverMsg = p.message || rMsg;
+    const fe = serverMsg ? friendlyError(serverMsg) : null;
+    const rr = reasonError(sourceReason(rSrc), serverMsg);
+    const picked = (fe && fe.kind) ? fe : rr;
+    if (picked) { repoError = picked.msg; repoErrorKind = picked.kind; repoReasoned = true; }
+    else if (!repos.length) { repoError = "网络异常，宿主会自动重试"; repoErrorKind = "network"; }
   }
 
   let repoStale = false;
@@ -512,16 +626,16 @@ function collect(input) {
   // 两路是同一个域名、同一个令牌：只要另一路这次真取到了，就证明网络通、令牌有效，
   // 失败的那一路更可能是权限或被限流——注意这是「推断」，不是证据，所以：
   //   1) 只改文案，errorKind 标成 scope?，不清缓存、不清 seen（一次性抖动不该让用户改令牌）；
-  //   2) 文案里保留「或这一路被限流，点刷新重试」，别把话说死。
+  //   2) 文案里保留「或这一路暂时被限流」，别把话说死；重试节奏交给宿主退避。
   // 有服务端 message 时走 friendlyError，那种才是确认过的 scope / token。
   const notifFetched = nSrc.status === "ready" && !error;
   const repoFetched = rSrc.status === "ready" && !repoError;
   const tzOff = tzOffsetOf(input.tz);
-  if (error && errorKind === "network" && repoFetched) {
-    error = "通知接口拒绝了请求：令牌多半缺少 notifications 权限，或这一路被限流，点刷新重试";
+  if (error && errorKind === "network" && repoFetched && !notifReasoned) {
+    error = "通知接口拒绝了请求：令牌多半缺少 notifications 权限，或这一路暂时被限流";
     errorKind = "scope?";
-  } else if (repoError && repoErrorKind === "network" && notifFetched) {
-    repoError = "仓库接口拒绝了请求：令牌多半缺少 repo 权限，或这一路被限流，点刷新重试";
+  } else if (repoError && repoErrorKind === "network" && notifFetched && !repoReasoned) {
+    repoError = "仓库接口拒绝了请求：令牌多半缺少 repo 权限，或这一路暂时被限流";
     repoErrorKind = "scope?";
   }
   // 底栏「上次取到数据」的时刻按路记：一路失败时，那一栏的时刻必须停住，
@@ -545,15 +659,41 @@ function collect(input) {
   // 取消屏蔽后不会把屏蔽期间的变化一次性误报
   const reposAll = repos.slice();
 
-  // ── 「不监控的仓库」：owner/repo 逗号分隔，默认 "-" 表示不过滤 ──
+  // ── 屏蔽仓库：设置里的 owner/repo 文本名单（批量/高级）+ 仓库详情一键屏蔽（存 storage） ──
+  const settingMuted = [];
   const muteRaw = String(settings.mute_repos || "").toLowerCase().trim();
   if (muteRaw && muteRaw !== "-") {
-    const muted = muteRaw.split(/[,，、\s]+/).filter(function (s) { return s; });
-    if (muted.length) {
-      repos = repos.filter(function (r) { return muted.indexOf(r.full.toLowerCase()) < 0; });
-    }
+    muteRaw.split(/[,，、\s]+/).forEach(function (s) { if (s) settingMuted.push(s); });
   }
-  // 被「不监控」筛掉的个数：空列表时用来区分「名下真没有仓库」和「都屏蔽了」
+  let canvasMuted = Array.isArray(storage.mutedRepos)
+    ? storage.mutedRepos.map(function (s) { return singleLine(s); }).filter(Boolean)
+    : [];
+  let lastMuted = singleLine(storage.lastMuted || "");
+  let lastMutedAt = Number(storage.lastMutedAt) || 0;
+  // 一键屏蔽的目标是当前仓库详情的选中项；用 storage 里的 kind/selKey，因为动作发生在切视图之前
+  const muteTarget = (storage.kind === "repo" && storage.selKey) ? String(storage.selKey) : "";
+  if (actionId === "mute-current" && muteTarget) {
+    const key = muteTarget.toLowerCase();
+    if (!canvasMuted.some(function (f) { return f.toLowerCase() === key; })) {
+      canvasMuted.push(muteTarget);
+      lastMuted = muteTarget;
+      lastMutedAt = now;
+    }
+  } else if (actionId === "unmute-last" && lastMuted) {
+    const key = lastMuted.toLowerCase();
+    canvasMuted = canvasMuted.filter(function (f) { return f.toLowerCase() !== key; });
+    lastMuted = "";
+    lastMutedAt = 0;
+  }
+  // 撤销条只在屏蔽后一小段时间内出现，避免几天后还挂着
+  const lastMutedRecent = !!lastMuted && lastMutedAt > 0 && (now - lastMutedAt) < 10 * 60 * 1000;
+  const muteKeys = {};
+  settingMuted.forEach(function (k) { muteKeys[k] = true; });
+  canvasMuted.forEach(function (f) { muteKeys[f.toLowerCase()] = true; });
+  if (Object.keys(muteKeys).length) {
+    repos = repos.filter(function (r) { return !muteKeys[r.full.toLowerCase()]; });
+  }
+  // 被屏蔽筛掉的个数：空列表时用来区分「名下真没有仓库」和「都屏蔽了」
   const reposHidden = reposAll.length - repos.length;
 
   // ── 列表 / 详情双视图：点列表条目进入画布内详情页（参照 jackson.github-feed） ──
@@ -563,7 +703,9 @@ function collect(input) {
   if (!tab) tab = all.length ? "notif" : (repos.length ? "repo" : "notif");
   // 仓库那边空着但通知有内容时，别让用户停在空栏目上；
   // 但用户自己点的「仓库」不能被切走，否则「都被不监控排除了」这类空态永远看不到。
-  if (tab === "repo" && !repos.length && all.length && !repoError && actionId !== "tab-repo") tab = "notif";
+  // 刚屏蔽完最后一个仓库时别跳走：用户需要在原地看到「撤销屏蔽」
+  if (tab === "repo" && !repos.length && all.length && !repoError
+    && actionId !== "tab-repo" && actionId !== "mute-current") tab = "notif";
   const notifList = all.slice(0, maxItems);
   const repoList = repos.slice(0, maxRepos);
   let view = storage.view === "detail" ? "detail" : "list";
@@ -584,10 +726,10 @@ function collect(input) {
     view = "list";
   } else if (actionId.indexOf("open-notif-") === 0) {
     const idx = Number(actionId.slice(11));
-    if (Number.isFinite(idx) && notifList[idx]) { kind = "notif"; sel = idx; view = "detail"; }
+    if (Number.isFinite(idx) && notifList[idx]) { kind = "notif"; sel = idx; view = "detail"; tab = "notif"; }
   } else if (actionId.indexOf("open-repo-") === 0) {
     const idx = Number(actionId.slice(10));
-    if (Number.isFinite(idx) && repoList[idx]) { kind = "repo"; sel = idx; view = "detail"; }
+    if (Number.isFinite(idx) && repoList[idx]) { kind = "repo"; sel = idx; view = "detail"; tab = "repo"; }
   } else if (view === "detail" && actionId === "prev") {
     sel = Math.max(0, sel - 1);
   } else if (view === "detail" && actionId === "next") {
@@ -621,6 +763,8 @@ function collect(input) {
     // 取不到数据时退回缓存条数，别让岛仔条瞬间归零。
     all: all, allRaw: allRaw, shown: notifList, unread: allRaw.length || all.length,
     repos: repos, reposAll: reposAll, reposHidden: reposHidden,
+    mutedRepos: canvasMuted, lastMuted: lastMuted,
+    lastMutedAt: lastMutedAt, lastMutedRecent: lastMutedRecent,
     repoError: repoError, repoErrorKind: repoErrorKind, repoStale: repoStale,
     error: error, errorKind: errorKind, stale: stale,
     lastFetchAt: lastFetchAt, lastNotifAt: lastNotifAt, lastRepoAt: lastRepoAt, tzOff: tzOff,
@@ -683,7 +827,8 @@ function repoNotice(deltas, ver) {
     title: single ? (d0.name + " " + deltaText(d0)) : deltas.length + " 个仓库有新动静",
     body: single
       ? ("现在 ★" + num(d0.stars) + " · Fork " + num(d0.forks) + " · Issue+PR " + num(d0.issues))
-      : top.join("\n")
+      : top.join("\n"),
+    icon: "star"
   };
 }
 // 合并多批待补发的仓库增量：同一仓库跨轮累加增减量，数值取最新
@@ -723,12 +868,32 @@ function buildNoticeContent(items, state) {
   let tail = "";
   if (single) {
     const it = items[0];
-    const titleLines = wrapNoticeLines(it.title, NOTICE_SINGLE_TITLE_LINES);
-    titleLines.forEach(function (line) { if (line) lines.push(line); });
-    [it.repo, noticeMeta(it, state)].forEach(function (v) {
-      const line = clipNoticeLine(v);
-      if (line) lines.push(line);
-    });
+    const metaLine = clipNoticeLine(noticeMeta(it, state));
+    const repoLine = clipNoticeLine(it.repo);
+    const metaCost = metaLine ? [...metaLine].length : 0;
+    const repoCost = repoLine ? [...repoLine].length : 0;
+    // 标题行数按剩余预算往下试。英文长标题 3 行就能吃掉 118 字，
+    // 会把「类型·时间」整行挤掉（实测：一条 CI 长标题只剩 3 行标题）。
+    // 两轮优先：先保证标题 + 时间 + 仓库都在，标题能折几行就折几行；
+    // 实在放不下仓库，再退到「标题 + 时间」。
+    let chosen = null;
+    for (let pass = 0; pass < 2 && !chosen; pass++) {
+      const wantRepo = pass === 0 && !!repoLine;
+      for (let n = NOTICE_SINGLE_TITLE_LINES; n >= 1; n--) {
+        const tl = wrapNoticeLines(it.title, n);
+        const cost = tl.reduce(function (s, l) { return s + [...l].length; }, 0)
+          + Math.max(0, tl.length - 1);
+        const need = cost + (metaLine ? 1 + metaCost : 0) + (wantRepo ? 1 + repoCost : 0);
+        if (need <= NOTICE_BODY_MAX) {
+          chosen = { lines: tl, withRepo: wantRepo };
+          break;
+        }
+      }
+    }
+    if (!chosen) chosen = { lines: wrapNoticeLines(it.title, 1), withRepo: false };
+    chosen.lines.forEach(function (line) { if (line) lines.push(line); });
+    if (metaLine) lines.push(metaLine);
+    if (chosen.withRepo && repoLine) lines.push(repoLine);
   } else {
     items.slice(0, NOTICE_MULTI_ITEMS).forEach(function (it) {
       const titleLine = clipNoticeLine(it.title);
@@ -807,71 +972,101 @@ function detailCanvas(state) {
 
   if (kind === "notif") {
     const meta = reasonMeta(item.reason);
-    const lines = wrapWidth(item.title, T_TITLE, W - GUTTER * 2);
-    for (let i = 0; i < lines.length; i++) {
-      nodes.push(text(lines[i], GUTTER, 74 + i * 22, T_TITLE, { weight: 700, fill: "$text", max_width: W - GUTTER * 2 }));
-    }
-    let fy = 74 + (lines.length - 1) * 22 + 30;
-    nodes.push(text(clip(item.repo, 46), GUTTER, fy, T_META, { fill: "$muted", max_width: 240 }));
+    const contentW = W - GUTTER * 2;
+    const lines = wrapWidth(item.title, 14, contentW).slice(0, 3);
+    lines.forEach(function (ln, i) {
+      nodes.push(text(ln, GUTTER, 72 + i * 20, 14, { weight: 700, fill: "$text", max_width: contentW }));
+    });
+    // 仓库出处
+    const repoY = 72 + (lines.length - 1) * 20 + 18;
+    nodes.push(text(clip(item.repo, 46), GUTTER, repoY, T_META, { fill: "$muted", max_width: contentW }));
+    // 元信息卡：原因胶囊 + 类型 + 时间
+    const cardTop = repoY + 8;
+    const cardH = 24;
+    nodes.push(rect(GUTTER, cardTop, contentW, cardH, 7, "$card"));
+    const baseY = cardTop + 16;
+    let cx = GUTTER + 8;
+    chipNodes(cx, baseY, meta.label, meta.color).forEach(function (n) { nodes.push(n); });
+    cx += textW(meta.label, 9) + 12 + 8;
     const dType = typeLabel(item.type);
     if (dType) {
-      nodes.push(text(dType, W - GUTTER, fy, T_META,
-        { align: "right", weight: 700, fill: item.type === "PullRequest" ? BLUE : "$muted" }));
+      nodes.push(text(dType, cx, baseY, T_META,
+        { weight: 700, fill: item.type === "PullRequest" ? BLUE : "$muted" }));
     }
-    fy += 22;
-    nodes.push(circle(GUTTER + 2, fy + 5, 3.5, meta.color));
-    nodes.push(text(meta.label, GUTTER + 13, fy + 9, T_META, { weight: 700, fill: meta.color, max_width: 96 }));
-    nodes.push(text(relTime(item.time, state.now, state.tzOff), GUTTER + 13 + Math.max(30, textW(meta.label, T_META)) + 10, fy + 9, T_META, { fill: "$muted" }));
-    fy += 20;
-    nodes.push(line(GUTTER, fy + 6, W - GUTTER, fy + 6, 1, "$track"));
-    const hint = reasonHint(item.reason) + "。点下方「在 GitHub 打开」看原文并回复，读完这条会从这里消失。";
-    const hl = wrapWidth(hint, T_META, W - GUTTER * 2);
-    for (let i = 0; i < Math.min(hl.length, 4); i++) {
-      nodes.push(text(hl[i], GUTTER, fy + 34 + i * 18, T_META, { fill: "$muted", max_width: W - GUTTER * 2 }));
+    const timeStr = relTime(item.time, state.now, state.tzOff);
+    if (timeStr) nodes.push(text(timeStr, W - GUTTER - 10, baseY, T_META, { align: "right", fill: "$muted" }));
+    // 说明卡填满到底部按钮上方；长标题时按剩余高度裁行，绝不压到按钮
+    const hintTop = cardTop + cardH + 10;
+    const hintBottom = FOOT_Y - 10;
+    if (hintBottom - hintTop > 26) {
+      nodes.push(rect(GUTTER, hintTop, contentW, hintBottom - hintTop, 8, "$card"));
+      const hint = reasonHint(item.reason) + "。在 GitHub 打开并标记已读后，下一轮刷新会从列表移除。";
+      const hl = wrapWidth(hint, T_META, contentW - 20);
+      const maxLines = Math.floor((hintBottom - hintTop - 16) / 16);
+      hl.slice(0, Math.max(1, maxLines)).forEach(function (ln, i) {
+        nodes.push(text(ln, GUTTER + 10, hintTop + 17 + i * 16, T_META, { fill: "$muted", max_width: contentW - 20 }));
+      });
     }
   } else {
+    const contentW = W - GUTTER * 2;
     const nameText = clip(item.name, 26);
-    nodes.push(text(nameText, GUTTER, 80, T_TITLE, { weight: 700, fill: "$text", max_width: 210 }));
+    nodes.push(text(nameText, GUTTER, 76, T_TITLE, { weight: 700, fill: "$text", max_width: 210 }));
     if (item.fork) {
-      nodes.push(text("fork", GUTTER + Math.min(textW(nameText, T_TITLE), 210) + 8, 80, T_META, { weight: 700, fill: BLUE }));
+      nodes.push(text("fork", GUTTER + Math.min(textW(nameText, T_TITLE), 210) + 8, 76, T_META, { weight: 700, fill: BLUE }));
     }
-    nodes.push(text(clip(item.full, 44), GUTTER, 100, T_META, { fill: "$muted", max_width: 260 }));
-    nodes.push(text(item.priv ? "私有仓库" : "公开仓库", W - GUTTER, 100, T_META, { align: "right", fill: "$muted" }));
-    nodes.push(line(GUTTER, 116, W - GUTTER, 116, 1, "$track"));
+    nodes.push(text(clip(item.full, 44), GUTTER, 96, T_META, { fill: "$muted", max_width: 250 }));
+    nodes.push(text(item.priv ? "私有" : "公开", W - GUTTER, 96, T_META, { align: "right", fill: "$muted" }));
 
-    // 三个指标并排：数值用标题字号，标签压在下面，扫一眼就知道仓库体量
+    // 三个指标卡：数值 + 标签，扫一眼就知道仓库体量
     const stats = [
       { label: "星标", value: num(item.stars) },
       { label: "Fork", value: num(item.forks) },
       { label: "Issue+PR", value: num(item.issues) }
     ];
+    const gap = 9;
+    const tw = (contentW - gap * 2) / 3;
+    const tileTop = 108;
+    const tileH = 52;
     for (let i = 0; i < stats.length; i++) {
-      const sx = GUTTER + i * 118;
-      nodes.push(text(stats[i].value, sx, 148, T_TITLE, { weight: 700, fill: "$text" }));
-      nodes.push(text(stats[i].label, sx, 166, T_META, { fill: "$muted" }));
+      const sx = GUTTER + i * (tw + gap);
+      nodes.push(rect(sx, tileTop, tw, tileH, 8, "$card"));
+      nodes.push(text(stats[i].value, sx + 12, tileTop + 23, 15, { weight: 700, fill: "$text" }));
+      nodes.push(text(stats[i].label, sx + 12, tileTop + 40, 9, { fill: "$muted" }));
     }
-    nodes.push(line(GUTTER, 184, W - GUTTER, 184, 1, "$track"));
-    nodes.push(text("最近推送 " + relTime(item.pushed, state.now, state.tzOff), GUTTER, 208, T_META, { fill: "$muted" }));
-    const hint = wrapWidth("星标、Fork、Issue 有变化时，列表里会标绿并弹一条提醒。", T_META, W - GUTTER * 2);
-    for (let i = 0; i < hint.length; i++) {
-      nodes.push(text(hint[i], GUTTER, 230 + i * 18, T_META, { fill: "$muted", max_width: W - GUTTER * 2 }));
-    }
+    nodes.push(text("最近推送 " + relTime(item.pushed, state.now, state.tzOff), GUTTER, 180, T_META, { fill: "$muted" }));
+
+    const hintTop = 190;
+    const hintBottom = FOOT_Y - 10;
+    nodes.push(rect(GUTTER, hintTop, contentW, hintBottom - hintTop, 8, "$card"));
+    const hint = wrapWidth(
+      "星标、Fork、Issue 增长会在列表标绿并弹提醒；点下方可屏蔽此仓库，屏蔽期间基线仍更新，取消后不会补报。",
+      T_META, contentW - 20
+    );
+    const maxLines = Math.floor((hintBottom - hintTop - 16) / 16);
+    hint.slice(0, Math.max(1, maxLines)).forEach(function (ln, i) {
+      nodes.push(text(ln, GUTTER + 10, hintTop + 17 + i * 16, T_META, { fill: "$muted", max_width: contentW - 20 }));
+    });
   }
 
   const footer = FOOT_Y;
   const link = item.url || "";
+  let bx = GUTTER;
   if (link) {
-    nodes.push(rect(GUTTER, footer, 132, 24, 8, ACCENT, { hover: { fill: "#5B34A8" }, hit: { open: link } }));
-    nodes.push(text("在 GitHub 打开", GUTTER + 66, footer + 16, T_BTN, { align: "center", weight: 600, fill: "#FFFFFF" }));
+    buttonNodes(bx, footer, 104, "在 GitHub 打开", { open: link }, { primary: true }).forEach(function (n) { nodes.push(n); });
+    bx += 108;
+    buttonNodes(bx, footer, 56, "复制链接", { copy: link }).forEach(function (n) { nodes.push(n); });
+    bx += 60;
   }
+  if (kind === "repo") {
+    buttonNodes(bx, footer, 88, "屏蔽此仓库", { action: "mute-current" },
+      { soft: true, color: ACCENT }).forEach(function (n) { nodes.push(n); });
+  }
+
   const hasPrev = state.sel > 0;
   const hasNext = state.sel < total - 1;
-  nodes.push(rect(152, footer, 74, 24, 8, "$track", hasPrev ? { hover: { fill: "$card" }, hit: { action: "prev" } } : {}));
-  nodes.push(text("上一条", 189, footer + 16, T_BTN, { align: "center", fill: hasPrev ? "$text" : "$dim" }));
-  nodes.push(rect(234, footer, 74, 24, 8, "$track", hasNext ? { hover: { fill: "$card" }, hit: { action: "next" } } : {}));
-  nodes.push(text("下一条", 271, footer + 16, T_BTN, { align: "center", fill: hasNext ? "$text" : "$dim" }));
-  nodes.push(rect(316, footer, 59, 24, 8, "$track", { hover: { fill: "$card" }, hit: { action: "refresh" } }));
-  nodes.push(text("刷新", 345.5, footer + 16, T_BTN, { align: "center", weight: 600, fill: "$text" }));
+  // 右侧簇：上一条 / 下一条。不放「刷新」——插件动作无法命令宿主立即重新拉取数据源。
+  buttonNodes(303, footer, 34, "‹", { action: "prev" }, { enabled: hasPrev, size: 13 }).forEach(function (n) { nodes.push(n); });
+  buttonNodes(341, footer, 34, "›", { action: "next" }, { enabled: hasNext, size: 13 }).forEach(function (n) { nodes.push(n); });
 
   return { height: CANVAS_H, nodes: nodes };
 }
@@ -879,27 +1074,41 @@ function detailCanvas(state) {
 function buildCanvas(state) {
   if (state.view === "detail") return detailCanvas(state);
   const totalStars = state.repos.reduce(function (s, r) { return s + r.stars; }, 0);
-  const nodes = [text("GitHub", GUTTER, 23, T_TITLE, { weight: 700, fill: "$text" })];
+  const nodes = [];
 
-  // 头部＝分段导航：通知 / 仓库各占满整屏，谁都不会被对方挤出可视区
+  // 品牌块：紫色底 + 包内 GitHub 标识
+  nodes.push(rect(GUTTER, 8, 20, 20, 6, ACCENT));
+  nodes.push({ image: "bell.svg", rect: [GUTTER + 3, 11, 14, 14], fit: "contain" });
+  nodes.push(text("GitHub", 38, 22, 12, { weight: 700, fill: "$text" }));
+
+  // 头部＝iOS 风格分段控件：滑块带稳定 id，切栏时由宿主补间滑动
   const tab = state.tab === "repo" ? "repo" : "notif";
-  // 底栏时刻跟当前栏走：通知栏看通知那一路，仓库栏看仓库那一路，
-  // 否则「通知 403、仓库正常」会让通知栏显示一个刚刷新过的假时刻。
-  const sideAt = tab === "repo" ? (state.lastRepoAt || 0) : (state.lastNotifAt || 0);
   const segs = [
     { key: "notif", label: "通知 " + state.unread },
     { key: "repo", label: "仓库 " + state.repos.length }
   ];
-  let sx = 76;
-  for (const s of segs) {
-    const sw = textW(s.label, T_META) + 20;
+  const segWs = segs.map(function (s) { return Math.max(58, textW(s.label, 10) + 26); });
+  const trackW = segWs.reduce(function (a, b) { return a + b; }, 0);
+  const tx = W - GUTTER - trackW;
+  nodes.push(rect(tx, 6, trackW, 26, 8, "$track"));
+  let sx = tx;
+  segs.forEach(function (s, i) {
+    if (s.key === tab) {
+      nodes.push(rect(sx + 3, 9, segWs[i] - 6, 20, 6, "$card",
+        { id: "seg-thumb", animate: { ms: 220, ease: "spring" }, shadow: "sm" }));
+    }
+    sx += segWs[i];
+  });
+  sx = tx;
+  segs.forEach(function (s, i) {
+    const sw = segWs[i];
     const on = s.key === tab;
-    // 先铺热区、再写字：hover 的底色是后画的半透明块，会把标签盖住
-    nodes.push(rect(sx, 6, sw, 28, 6, "#00000000", { hover: { fill: "$card" }, hit: { action: "tab-" + s.key } }));
-    nodes.push(text(s.label, sx + 10, 24, T_META, { weight: 700, fill: on ? "$text" : "$muted" }));
-    if (on) nodes.push(line(sx + 8, 34, sx + sw - 8, 34, 2, ACCENT));
-    sx += sw + 6;
-  }
+    // 热区透明；文字后画，避免被 hover 底色盖住
+    nodes.push(rect(sx, 6, sw, 26, 8, "#00000000", { hit: { action: "tab-" + s.key } }));
+    nodes.push(text(s.label, sx + sw / 2, 23, 10,
+      { align: "center", weight: on ? 700 : 600, fill: on ? "$text" : "$muted" }));
+    sx += sw;
+  });
   nodes.push(line(0, HEAD_H, W, HEAD_H, 1, "$track"));
 
   const rows = [];
@@ -956,12 +1165,17 @@ function buildCanvas(state) {
       // 令牌问题直接给一个建令牌的深链（scope 已预勾），省掉翻四层设置
       if (noToken || scopeIssue || tokenIssue) {
         const scopes = repoSide ? "notifications,repo" : "notifications";
+        const tokenUrl = "https://github.com/settings/tokens/new?scopes=" + scopes + "&description=Daozai";
         gy += 6;
-        nodes.push(rect(GUTTER, gy, 150, 26, 8, ACCENT,
-          { hover: { fill: "#5B34A8" }, hit: { open: "https://github.com/settings/tokens/new?scopes=" + scopes + "&description=Daozai" } }));
-        nodes.push(text("打开令牌创建页", GUTTER + 75, gy + 17, T_BTN, { align: "center", weight: 600, fill: "#FFFFFF" }));
+        buttonNodes(GUTTER, gy, 150, "打开令牌创建页", { open: tokenUrl },
+          { primary: true, h: 26, size: 10 }).forEach(function (n) { nodes.push(n); });
+        buttonNodes(GUTTER + 158, gy, 96, "复制链接", { copy: tokenUrl },
+          { h: 26, size: 10 }).forEach(function (n) { nodes.push(n); });
       }
     } else {
+      // 品牌图标让空态更像一个完整产品，而不是空白报错框
+      nodes.push(rect(W / 2 - 20, 78, 40, 40, 11, ACCENT));
+      nodes.push({ image: "bell.svg", rect: [W / 2 - 11, 87, 22, 22], fit: "contain" });
       // 这一栏本身没出错，但另一栏错了：一行红字说明，而不是把别人的错误整页摆过来
       if (sideErr) {
         const sideMain = String(sideErr).split("：")[0];
@@ -984,25 +1198,27 @@ function buildCanvas(state) {
             { align: "center", fill: "$muted", max_width: W - GUTTER * 4 }));
         }
       } else if (state.reposHidden > 0) {
-        // 仓库确实有，只是全被「不监控」筛掉了，别让用户以为令牌没权限
+        // 仓库确实有，只是全被屏蔽了，别让用户以为令牌没权限
         nodes.push(text("仓库都被「不监控的仓库」排除了", W / 2, 140, T_TITLE, { align: "center", weight: 700, fill: "$text" }));
-        nodes.push(text("去设置里删掉对应条目，仓库就会重新出现", W / 2, 168, T_META,
+        // 一键屏蔽在插件存储、设置名单在宿主设置，两套互不相通：按能否撤销给不同说明，
+        // 别让用户以为一键屏蔽会回填到设置文本框。
+        const muteHint = state.lastMuted
+          ? "一键屏蔽保存在插件内，点下方可撤销；长期固定请把 owner/repo 填进设置"
+          : "可在仓库详情一键屏蔽（仅存插件内），或把 owner/repo 填进设置名单";
+        nodes.push(text(muteHint, W / 2, 168, T_META,
           { align: "center", fill: "$muted", max_width: W - GUTTER * 4 }));
+        if (state.lastMuted) {
+          buttonNodes(W / 2 - 72, 188, 144, "撤销最近屏蔽", { action: "unmute-last" },
+            { soft: true, color: ACCENT }).forEach(function (n) { nodes.push(n); });
+        }
       } else {
         nodes.push(text("还没有读到仓库", W / 2, 140, T_TITLE, { align: "center", weight: 700, fill: "$text" }));
         nodes.push(text("名下没有公开仓库；私有仓库要在令牌里勾上 repo 才会出现", W / 2, 168, T_META,
           { align: "center", fill: "$muted", max_width: W - GUTTER * 4 }));
       }
     }
-    // 出错时不再放「测试连接」按钮：它只是让宿主再取一次数，不换令牌结果不会变，
-    // 反而和「打开令牌创建页」抢注意力。但「刷新」要留着——错误文案里就写着「点刷新重试」，
-    // 画布上没有热区的话这句指引落不了地。
-    const stampEmpty = sideAt ? ("上次 " + stampOf(sideAt, state.now, state.tzOff)) : "尚未取到";
-    nodes.push(text(stampEmpty, W - GUTTER - 59 - 8, FOOT_Y + 18, T_META, { align: "right", fill: "$muted", max_width: 118 }));
-    nodes.push(rect(W - GUTTER - 59, FOOT_Y + 2, 59, 24, 8, "$card",
-      { hover: { fill: "$track" }, hit: { action: "refresh" } }));
-    nodes.push(text("刷新", W - GUTTER - 29.5, FOOT_Y + 18, T_BTN,
-      { align: "center", weight: 600, fill: "$text" }));
+    // 错误/空态不放插件内「刷新」：数据源由宿主按周期与失败退避抓取，插件按钮无法令其立即
+    // 重新请求；更新令牌后宿主会在新一轮自动带上新凭据。取数时间统一看宿主底部「最近取数」。
     return { height: CANVAS_H, nodes: nodes };
   }
 
@@ -1024,20 +1240,42 @@ function buildCanvas(state) {
       const gIdx = state.notifPage * PAGE_NOTIF + ni;
       const meta = reasonMeta(it.reason);
       const tg = typeLabel(it.type);
-      rows.push(rect(4, y, W - 8, ROW_N - 4, 8, "#00000000", { hover: { fill: "$card" }, hit: { action: "open-notif-" + gIdx } }));
-      rows.push(circle(GUTTER + 3, y + 12, 3, meta.color));
-      rows.push(text(clip(it.title, 32), GUTTER + 14, y + 16, T_ROW, { weight: 500, fill: "$text", max_width: W - GUTTER - 28 }));
-      // 类型放在第二行开头，和仓库名一起当"出处"读；标题行保持统一左边缘
-      let mx = GUTTER + 14;
+      const timeStr = relTime(it.time, state.now, state.tzOff);
+      const titleMaxW = W - GUTTER * 2;
+
+      // 第二行：原因胶囊 + 类型 + 仓库，右侧固定时间
+      const baseY = y + 33;
+      const rightW = Math.max(48, textW(timeStr, 9) + 4);
+      let mx = GUTTER;
+      const chipW = textW(meta.label, 9) + 12;
+      mx += chipW + 7;
       if (tg) {
-        rows.push(text(tg, mx, y + 32, T_META, { weight: 700, fill: it.type === "PullRequest" ? BLUE : "$muted" }));
-        mx += textW(tg, T_META) + 4;
-        rows.push(text("·", mx, y + 32, T_META, { fill: "$muted" }));
-        mx += 9;
+        mx += textW(tg, 9) + 5;
       }
-      rows.push(text(clip(it.repo, 36), mx, y + 32, T_META, { fill: "$muted", max_width: W - GUTTER - mx - 4 }));
-      rows.push(text(clip(meta.label + " · " + relTime(it.time, state.now, state.tzOff), 16), W - GUTTER, y + 32, T_META,
-        { align: "right", fill: "$muted", max_width: 122 }));
+      const repoAvail = Math.max(40, W - GUTTER - rightW - mx - 6);
+
+      // 每一行悬停都给一致的详情卡：列表里被截断的标题/仓库在浮层中折行补全。
+      // 行数克制（标题 2 行 + 仓库 1 行 + 元信息 1 行），控制整画布文字总量。
+      const hover = { fill: "$card" };
+      const dl = [];
+      hoverLines(it.title, 2).forEach(function (l) { dl.push(l); });
+      hoverLines(it.repo, 1).forEach(function (l) { dl.push(l); });
+      const metaLine = [tg, meta.label, timeStr].filter(Boolean).join(" · ");
+      hoverLines(metaLine, 1).forEach(function (l) { dl.push(l); });
+      if (dl.length) hover.details = dl.slice(0, 4);
+      rows.push(rect(4, y, W - 8, ROW_N - 4, 8, "#00000000",
+        { hover: hover, hit: { action: "open-notif-" + gIdx } }));
+
+      rows.push(text(clip(it.title, 40), GUTTER, y + 17, 12,
+        { weight: 600, fill: "$text", max_width: titleMaxW }));
+      chipNodes(GUTTER, baseY, meta.label, meta.color).forEach(function (n) { rows.push(n); });
+      let tx = GUTTER + chipW + 7;
+      if (tg) {
+        rows.push(text(tg, tx, baseY, 9, { weight: 700, fill: it.type === "PullRequest" ? BLUE : "$muted" }));
+        tx += textW(tg, 9) + 5;
+      }
+      rows.push(text(clip(it.repo, 30), tx, baseY, 9, { fill: "$muted", max_width: repoAvail }));
+      rows.push(text(timeStr, W - GUTTER, baseY, 9, { align: "right", fill: "$muted", max_width: rightW }));
       y += ROW_N;
     });
     if (state.notifPage === state.notifPages - 1 && state.all.length > state.shown.length) {
@@ -1056,26 +1294,52 @@ function buildCanvas(state) {
       rows.push(text(clip(state.repoError, 34), GUTTER, y + 15, T_META, { fill: "#E8A15C", max_width: W - GUTTER * 2 }));
       y += 26;
     }
+    // 刚屏蔽完且列表还有其他仓库：顶部给一条可点撤销的提示条
+    if (state.lastMutedRecent) {
+      rows.push(rect(4, y, W - 8, 30, 8, withAlpha(ACCENT, 0.10),
+        { hover: { fill: withAlpha(ACCENT, 0.18) }, hit: { action: "unmute-last" } }));
+      rows.push(text("已屏蔽 " + clip(state.lastMuted, 26), GUTTER + 4, y + 19, 9,
+        { weight: 600, fill: ACCENT, max_width: 250 }));
+      rows.push(text("撤销", W - GUTTER - 4, y + 19, 9,
+        { align: "right", weight: 700, fill: ACCENT }));
+      y += 36;
+    }
     state.pageRepos.forEach(function (r, ri) {
       const gIdx = state.repoPage * PAGE_REPO + ri;
       const d = state.deltaOf(r.full);
-      rows.push(rect(4, y, W - 8, ROW_R - 4, 8, "#00000000", { hover: { fill: "$card" }, hit: { action: "open-repo-" + gIdx } }));
       const nameText = clip(r.name, 24);
-      const nameW = Math.min(textW(nameText, T_ROW), 170);
-      rows.push(text(nameText, GUTTER, y + 18, T_ROW, { weight: 600, fill: "$text", max_width: 170 }));
-      if (r.fork) {
-        rows.push(text("fork", GUTTER + nameW + 7, y + 18, T_META, { weight: 700, fill: BLUE }));
-      }
-      rows.push(text("★ " + num(r.stars) + " · Fork " + num(r.forks), W - GUTTER, y + 18, T_META,
-        { align: "right", fill: "$muted" }));
+      const rightStr = relTime(r.pushed, state.now, state.tzOff) + (r.priv ? " · 私有" : "");
       const issueText = "Issue+PR " + num(r.issues);
-      rows.push(text(issueText, GUTTER, y + 36, T_META, { fill: "$muted", max_width: 120 }));
-      if (d) {
-        // 三个增量全中时 "★+2 Fork+1 Issue+1" 约 100px，留 132 才不会截成省略号
-        rows.push(text(deltaText(d), GUTTER + Math.max(52, textW(issueText, T_META)) + 10, y + 36, T_META,
-          { weight: 700, fill: GREEN, max_width: 132 }));
+      const delta = d ? deltaText(d) : "";
+      const baseY = y + 36;
+
+      // 与通知行一致：悬停即看完整仓库名与指标，不依赖估算是否截断。
+      const hover = { fill: "$card" };
+      const rdl = [];
+      hoverLines(r.full, 2).forEach(function (l) { rdl.push(l); });
+      hoverLines(
+        ["★" + num(r.stars), "Fork " + num(r.forks), issueText, rightStr].join(" · "), 1
+      ).forEach(function (l) { rdl.push(l); });
+      if (rdl.length) hover.details = rdl.slice(0, 3);
+      rows.push(rect(4, y, W - 8, ROW_R - 4, 8, "#00000000",
+        { hover: hover, hit: { action: "open-repo-" + gIdx } }));
+
+      const nameW = Math.min(textW(nameText, 12), 170);
+      rows.push(text(nameText, GUTTER, y + 18, 12, { weight: 600, fill: "$text", max_width: 170 }));
+      if (r.fork) {
+        rows.push(text("fork", GUTTER + nameW + 7, y + 18, 9, { weight: 700, fill: BLUE }));
       }
-      rows.push(text(relTime(r.pushed, state.now, state.tzOff) + (r.priv ? " · 私有" : ""), W - GUTTER, y + 36, T_META,
+      rows.push(text("★ " + num(r.stars) + " · Fork " + num(r.forks), W - GUTTER, y + 18, 9,
+        { align: "right", fill: "$muted" }));
+
+      rows.push(text(issueText, GUTTER, baseY, 9, { fill: "$muted", max_width: 110 }));
+      if (delta) {
+        const dx = GUTTER + textW(issueText, 9) + 10;
+        const dw = textW(delta, 9) + 12;
+        rows.push(rect(dx, baseY - 11, dw, 13, 3, withAlpha(GREEN, 0.15)));
+        rows.push(text(delta, dx + 6, baseY, 9, { weight: 700, fill: GREEN, max_width: 150 }));
+      }
+      rows.push(text(rightStr, W - GUTTER, baseY, 9,
         { align: "right", fill: "$muted", max_width: 110 }));
       y += ROW_R;
     });
@@ -1114,20 +1378,13 @@ function buildCanvas(state) {
       nextOn ? { hover: { fill: "$track" }, hit: { action: "next-page" } } : {}));
     nodes.push(text("›", GUTTER + 84, FOOT_Y + 18, T_BTN, { align: "center", weight: 700, fill: nextOn ? "$text" : "$dim" }));
   }
-  // 底栏右侧：「上次取到数据的时刻 + 刷新按钮」。
-  // 时间精确到秒，是因为 60 秒一轮的自动刷新本身就会让分钟数变化——只有秒级时刻才能分清
-  // 「刚点按钮就跳了」和「等到下一轮自动刷新才跳」。时间停着不动 = 这一路没取到数据。
-  const stamp = sideAt ? ("上次 " + stampOf(sideAt, state.now, state.tzOff)) : "尚未取到";
-  const stampW = Math.min(textW(stamp, T_META), 118);
-  const stampX = W - GUTTER - 59 - 8;
-  nodes.push(text(stamp, stampX, FOOT_Y + 18, T_META, { align: "right", fill: "$muted", max_width: 118 }));
+  // 底栏只保留左侧的滚动 / 缓存提示与分页。取数时刻看宿主底部「最近取数」，
+  // 插件内也不再放「刷新」：点击动作无法命令宿主立即重新抓取，放了只会制造假反馈。
   const hintX = pages > 1 ? GUTTER + 110 : GUTTER;
   if (hint) {
-    const hintMax = Math.max(48, stampX - stampW - 8 - hintX);
-    nodes.push(text(hint, hintX, FOOT_Y + 18, T_META, { fill: "$muted", max_width: hintMax }));
+    nodes.push(text(hint, hintX, FOOT_Y + 18, T_META,
+      { fill: "$muted", max_width: W - GUTTER - hintX }));
   }
-  nodes.push(rect(W - GUTTER - 59, FOOT_Y + 2, 59, 24, 8, "$card", { hover: { fill: "$track" }, hit: { action: "refresh" } }));
-  nodes.push(text("刷新", W - GUTTER - 29.5, FOOT_Y + 18, T_BTN, { align: "center", weight: 600, fill: "$text" }));
   return { height: CANVAS_H, nodes: nodes };
 }
 
@@ -1175,7 +1432,11 @@ function refresh(input) {
     notice = {
       id: "gh-" + String(lead.id).slice(0, 40) + "-" + leadVer,
       title: content.title,
-      body: content.body
+      body: content.body,
+      // 宿主 0.6.75 起 notice 可指定内置图标；star 最贴近 GitHub 的「关注/星标」语义。
+      // 内置图标只有 heart/cake/ring/plane/star/gift/flag/calendar/coffee/coin/sun/moon/caps-lock，
+      // 暂不支持插件自带 SVG（已另提需求）。
+      icon: "star"
     };
     if (notifyRepo && deltas.length) pendingOut = mergeDeltas(pendingOut, serializeDeltas(deltas));
   } else if (notifyRepo && deltas.length) {
@@ -1196,12 +1457,13 @@ function refresh(input) {
     };
   });
 
-  // 只有「确认过的凭据问题」算 cred：noToken（没填）/ scope（服务端明确 403）/ token（401）。
+  // 只有「确认过的凭据问题」算 cred：noToken（没填）/ scope（服务端明确说缺权限或撤权）/ token（401、坏令牌）。
+  // 注意 scope? 是「只有状态码、原因不明的 403」推断，network 包含限流 / 429 / 抖动——这两类都不算 cred。
   const isCred = function (k) { return k === "noToken" || k === "scope" || k === "token"; };
 
   // 缓存写入策略：成功写新、其余一律保留旧，只有「确认过的凭据问题」才清空
-  // （撤权 / 401 / 服务端明确说缺 scope）。scope? 是推断，不能清——一次 500 抖动
-  // 就把 seen 清掉，下一轮会把几十条旧未读全当新通知重弹。
+  // （明确撤权 / 401 / 坏令牌 / 服务端明确说缺 scope）。限流、裸 403、scope? 推断和网络抖动都不能清：
+  // 一次临时限流就把 seen / items / 上次成功时间清掉，下一轮会把几十条旧未读全当新通知重弹。
   let nextInit, nextSeen, nextItems;
   if (state.notifOk) {
     nextInit = true;
@@ -1289,6 +1551,13 @@ function refresh(input) {
   const outRepoPage = (state.view === "detail" && state.kind === "repo")
     ? Math.floor(state.sel / PAGE_REPO) : state.repoPage;
 
+  // 刘海只输出常驻文本。曾试过新宿主的 pinned.primary「查看」按钮，但插件无法命令宿主
+  // 展开状态页，点击只会得到宿主默认的「操作已完成」反馈，反而误导，故不提供主点击动作；
+  // 点刘海的展开/悬停行为交还给宿主默认设置。
+  const pinned = state.unread
+    ? { text: clip("GitHub " + state.unread, MAX_PIN) }
+    : (deltas.length ? { text: clip("GitHub " + deltaShort(deltas[0]), MAX_PIN) } : null);
+
   return {
     status: {
       state: stateName,
@@ -1297,9 +1566,7 @@ function refresh(input) {
       note: note
     },
     canvas: buildCanvas(view),
-    pinned: state.unread
-      ? { text: clip("GitHub " + state.unread, MAX_PIN) }
-      : (deltas.length ? { text: clip("GitHub " + deltaShort(deltas[0]), MAX_PIN) } : null),
+    pinned: pinned,
     notice: notice,
     storage: {
       initialized: nextInit,
@@ -1317,6 +1584,9 @@ function refresh(input) {
       notifPage: outNotifPage,
       repoPage: outRepoPage,
       pendingRepoDeltas: pendingOut,
+      mutedRepos: state.mutedRepos,
+      lastMuted: state.lastMuted,
+      lastMutedAt: state.lastMutedAt,
       v: CACHE_VERSION
     }
   };

@@ -2,7 +2,7 @@
   "id": "github.notify",
   "name": "GitHub 通知",
   "author": "urJackson",
-  "version": "1.0.1",
+  "version": "2.0.2",
   "api": 1,
   "runtime": "js",
   "entry": "main.js",
@@ -24,6 +24,7 @@
   ],
   "dataVersion": 1,
   "permissions": { "source.read": "https" },
+  "attribution": { "label": "GitHub", "url": "https://github.com/notifications" },
   "refreshSeconds": 60,
   "network": {
     "hosts": ["api.github.com", "github.com"],
@@ -93,7 +94,7 @@
     },
     {
       "key": "mute_repos",
-      "label": "不监控的仓库（owner/repo，逗号分隔）",
+      "label": "固定屏蔽名单 owner/repo（逗号分隔）；仓库页一键屏蔽只存在插件内，不同步到此框",
       "type": "text",
       "default": "-"
     }

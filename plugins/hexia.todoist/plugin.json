@@ -1,0 +1,109 @@
+{
+  "id": "hexia.todoist",
+  "name": "Todoist 待办",
+  "titleAccent": "待办",
+  "author": "hexia",
+  "version": "1.0.0",
+  "api": 1,
+  "runtime": "js",
+  "refreshSeconds": 300,
+  "entry": "main.js",
+  "cover": "cover.png",
+  "owner": "status",
+  "capabilities": [
+    "status.page",
+    "action",
+    "apps.launch",
+    "island.pinned",
+    "settings",
+    "storage",
+    "timer"
+  ],
+  "dataVersion": 1,
+  "navigationIcon": {
+    "path": "M4 6.5L5.5 8L8 5 M11 6.5H20 M4 13L5.5 14.5L8 11.5 M11 13H20 M4 19.5L5.5 21L8 18 M11 19.5H20",
+    "background": "#E4432F"
+  },
+  "permissions": {
+    "source.read": "https"
+  },
+  "network": {
+    "hosts": [
+      "api.todoist.com",
+      "todoist.com",
+      "app.todoist.com"
+    ],
+    "sources": [
+      {
+        "key": "tasks",
+        "url": "https://api.todoist.com/api/v1/tasks/filter?limit=50&query={settings.filter}"
+      },
+      {
+        "key": "week",
+        "url": "https://api.todoist.com/api/v1/tasks/filter?limit=50&query=7%20days"
+      },
+      {
+        "key": "all",
+        "url": "https://api.todoist.com/api/v1/tasks/filter?limit=50&query=all"
+      }
+    ],
+    "credential": {
+      "label": "Todoist API 令牌（Todoist 设置 → 集成 → 开发者 → API 令牌）",
+      "header": "Authorization",
+      "prefix": "Bearer "
+    },
+    "minRefreshSeconds": 60
+  },
+  "attribution": {
+    "label": "Todoist",
+    "url": "https://todoist.com"
+  },
+  "statusLayout": {
+    "components": [
+      {
+        "type": "state"
+      },
+      {
+        "type": "alert"
+      },
+      {
+        "type": "list"
+      },
+      {
+        "type": "actions"
+      },
+      {
+        "type": "text"
+      }
+    ],
+    "style": {
+      "accent": "#E4432F",
+      "density": "comfortable",
+      "surface": "card"
+    }
+  },
+  "settings": [
+    {
+      "key": "filter",
+      "label": "默认筛选条件（如 today | overdue、#工作）",
+      "type": "text",
+      "default": "today | overdue"
+    },
+    {
+      "key": "target",
+      "label": "目标日期（摘要里显示距它还有几天）",
+      "type": "date",
+      "default": "2027-12-31"
+    },
+    {
+      "key": "max_items",
+      "label": "列表最多显示条数",
+      "type": "number",
+      "default": "5",
+      "min": 1,
+      "max": 8,
+      "step": 1,
+      "precision": 0
+    }
+  ]
+}
